@@ -11,7 +11,7 @@ __pycache__/
 *.pt
 *.onnx
 .subagents/
-build/
-dist/
+/build/
+/dist/
 tmp/
 .system_generated/
