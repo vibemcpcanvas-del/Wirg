@@ -8,6 +8,7 @@ Source of truth for observed implementation progress and verification evidence. 
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Phase 00 — Repository Foundation | `Complete` | `main` | 2026-11-27 | 2026-11-27 | `python3 scripts/verify_workspace.py --strict --json` (`ok: true`, 0 errors, 0 warnings), `git diff --check` (exit 0), `7월 22일.py` SHA-256 `6A0F5E9F1A1D41C31517FF4EC27B535E3B92E8777987485A1147F95FA434ACB6` | None |
 | Phase 01 — Baseline Audit, Safe Mocking & Characterization Tests | Complete | phase-01-baseline-audit-mocking | 2026-11-27 | 2026-11-27 | 17 pytest tests passed; strict workspace checks passed with 0 errors/warnings; git diff --check exit 0; baseline SHA-256 unchanged | None |
+| Phase 02 — Modular Refactoring & Safety Hardening | `Complete` | phase-02-modular-refactoring | 2026-11-27 | 2026-11-27 | pytest 37 passed; strict JSON and strict workspace verification passed with 0 errors/warnings; git diff --check exit 0 | None |
 
 ## Activity Log
 
@@ -47,3 +48,30 @@ Source of truth for observed implementation progress and verification evidence. 
 - Re-ran python3 scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
 - Re-ran python3 scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
 - Re-ran git diff --check -> exit 0. Git emitted only working-copy LF-to-CRLF notices for text files.
+
+### 2026-11-27 — Phase 02: Modular Refactoring & Safety Hardening
+- Confirmed the current branch is phase-02-modular-refactoring and phase-01-baseline-audit-mocking is an ancestor of HEAD. Changes remain uncommitted and unpushed.
+- Split the entrypoint into environment, learning, authority, adapter, application, configuration, and presentation modules. Replaced Phase 01 source-defect assertions with production regression tests while retaining the Phase 01 deterministic specification harness.
+- Ran python3 -m pytest tests/ -v -> exit 0, 37 passed (pytest 9.2.0, Python 3.13.15).
+- Ran python3 scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
+- Ran python3 scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Ran git diff --check -> exit 0. Git reported only LF-to-CRLF working-copy notices for 7월 22일.py, PLANS.md, and tests/test_runner_baseline_and_defects.py.
+
+#### 1:1 Proven vs Unproven / Fail-Closed
+
+| Required claim | Proven / observed verification result | Unproven or fail-closed result |
+| :--- | :--- | :--- |
+| Dual-stream model and online TD(0) baseline | Regression tests verify 14 state inputs, 20x17 sequence input, 10 outputs, SmoothL1, clip norm 1.0, epsilon 0.99 with decay 0.99 to floor 0.05, replay-free update, and target synchronization on update 500. | No long-running training session was run. Target synchronization was exercised at the boundary update inside a production Armed-step authorization. |
+| Environment shaping and action timing | Tests verify score +0.1, risk decay 0.05, V(s), intervention score -20 and risk +69, reward clipping to both bounds, 0.35-second action pacing, and 0.5-second handoff deadline. | No connected game or live scoring source was available to validate runtime state semantics. |
+| Observation schema and cadence | The injected sensor test verifies 17 fields. Constants and application scheduling specify 11 keys, 4 mouse values, 2 metadata flags, 20 samples, and 10 Hz. | Live keyboard, mouse, and Windows metadata sampling were not started. Physical sampling cadence remains unverified. |
+| Authority typestates and dispatch/learning gate | Production authority tests cover Disarmed, Armed, debounce, cooldown, terminal shutdown, invalid transitions, debounce restart, late timer polling, manual disarm, and shutdown from every nonterminal state. Both controller dispatch and online learning require a current Armed-step token. | Real pynput callback races were not exercised. Controlled thread tests verify serialized takeover against an in-flight authorized step. |
+| Shared state and simulation synchronization | Concurrency tests exercise the authority lock and SimulationGate. Environment mutations use env.lock, and environment methods do not sleep or call adapters. | No physical input/action interleaving was run. Real device timing remains unverified. |
+| Presentation thread ownership | A worker-thread test posts through the queue and confirms only the owner thread can drain. Static regression checks keep root.winfo_exists calls inside the UI poll method. | No Tk window or GUI event loop was created. Platform-specific GUI behavior remains unproven. |
+| Checkpoint validation and shutdown save | Tests confirm torch.load uses weights_only=True, valid state-dict round-trip, schema rejection before mutation, atomic save cleanup, one shutdown save, and terminal shutdown after save failure. | The existing user checkpoint file was not available for compatibility testing. |
+| State and model input validation | Tests reject wrong dimensions, nonnumeric values, NaN, infinity, conversion overflow, and invalid feeder data before dispatch or learning. | No external game state producer exists in this repository. The default feeder exposes the environment vector, while external state ingestion requires an injected feeder. |
+| Injectable adapters and entrypoint isolation | Tests use injected state, sensor, controller, and presentation ports without starting OS or GUI hooks. The compatibility entrypoint imports without starting the runtime. | Live pynput listeners and controller injection were not run. The input package and device behavior remain unverified. |
+
+#### Verification After the Evidence Record
+
+- Re-ran python3 scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
+- Re-ran git diff --check -> exit 0. Git reported only working-copy LF-to-CRLF notices for modified text files.

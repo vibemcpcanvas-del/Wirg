@@ -1,0 +1,51 @@
+"""Behavioral constants shared by the runner modules."""
+
+from pathlib import Path
+
+STATE_DIM = 14
+TIME_STEPS = 20
+KEYBOARD_DIM = 11
+MOUSE_DIM = 4
+OS_META_DIM = 2
+TIME_SERIES_DIM = KEYBOARD_DIM + MOUSE_DIM + OS_META_DIM
+OBSERVATION_RATE_HZ = 10.0
+ACTION_INTERVAL_SECONDS = 0.35
+ACTION_SETTLE_SECONDS = 0.02
+TAKEOVER_DEBOUNCE_SECONDS = 4.0
+HANDOFF_COOLDOWN_SECONDS = 0.5
+LEARNING_RATE = 0.0001
+DISCOUNT_FACTOR = 0.95
+INITIAL_EPSILON = 0.99
+MINIMUM_EPSILON = 0.05
+EPSILON_DECAY = 0.99
+TARGET_SYNC_INTERVAL = 500
+GRADIENT_CLIP_NORM = 1.0
+REWARD_MINIMUM = -10.0
+REWARD_MAXIMUM = 10.0
+
+ACTIONS = (
+    "NOISE",
+    "WAIT",
+    "TELEPORT",
+    "BATTERY",
+    "SNACK",
+    "REST",
+    "SHOWBOAT",
+    "TURN_BACK",
+    "TURN_LEFT",
+    "TURN_RIGHT",
+)
+NOISE_KEYS = ("4", "2", "e", "w", "a", "t", "PAGE_DOWN", "f", "g")
+ACTION_KEYS = {
+    "TELEPORT": "UP",
+    "BATTERY": "d",
+    "SNACK": "d",
+    "REST": "w",
+    "SHOWBOAT": "q",
+    "TURN_BACK": "s",
+    "TURN_LEFT": "LEFT",
+    "TURN_RIGHT": "RIGHT",
+}
+TRACKED_VK_CODES = (0x57, 0x41, 0x53, 0x44, 0x51, 0x45, 0x52, 0x46, 0x10, 0x20, 0x0D)
+CHECKPOINT_PATH = Path("adaptive_runner_dqn_v4_1_online.pth")
+
