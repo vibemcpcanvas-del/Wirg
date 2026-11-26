@@ -1,22 +1,23 @@
 # Codex CLI Project Configuration (loaded for trusted projects)
 # Docs: https://learn.chatgpt.com/docs/models & https://developers.openai.com/plugins/build/plugins
 
-model = "gpt-6.2-astra"
-model_reasoning_effort = "high"
-sandbox_mode = "workspace-write"
-approval_policy = "on-request"
+model = "gpt-6-luna"
+model_reasoning_effort = "ultra"
+model_reasoning_summary = "detailed"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+web_search = "live"
 
-[profiles.astra]
-model = "gpt-6.2-astra"
-model_reasoning_effort = "high"
+[agents]
+enabled = false
 
-[profiles.astra_deep]
-model = "gpt-6.2-astra"
-model_reasoning_effort = "xhigh"
+[features]
+multi_agent_v2 = false
 
-[profiles.sol]
-model = "gpt-6.2-sol"
-model_reasoning_effort = "medium"
+[mcp_servers.subagent-swarm]
+command = "python"
+args = ['C:\Users\ROCmAdmin\.codex\subagent_mcp_server.py']
+enabled = true
 
 [plugins."repo-harness-guard@local-repo"]
 enabled = true

@@ -7,6 +7,7 @@ Source of truth for observed implementation progress and verification evidence. 
 | Phase | Status | Branch | Started | Completed | Evidence | Blockers |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Phase 00 — Repository Foundation | `Complete` | `main` | 2026-11-27 | 2026-11-27 | `python3 scripts/verify_workspace.py --strict --json` (`ok: true`, 0 errors, 0 warnings), `git diff --check` (exit 0), `7월 22일.py` SHA-256 `6A0F5E9F1A1D41C31517FF4EC27B535E3B92E8777987485A1147F95FA434ACB6` | None |
+| Phase 01 — Baseline Audit, Safe Mocking & Characterization Tests | Complete | phase-01-baseline-audit-mocking | 2026-11-27 | 2026-11-27 | 17 pytest tests passed; strict workspace checks passed with 0 errors/warnings; git diff --check exit 0; baseline SHA-256 unchanged | None |
 
 ## Activity Log
 
@@ -18,3 +19,31 @@ Source of truth for observed implementation progress and verification evidence. 
 - Tailored `AGENTS.md` (32 lines, within 100-line budget), `GOALS.md`, `PLANS.md`, `.gitignore`, and `harness/build/phase-00-repository-foundation.md` for the Adaptive Runner project without compiling or altering application source code.
 - Executed `python3 scripts/verify_workspace.py --strict --json` -> exit `0` (`ok: true`, `error_count: 0`, `warning_count: 0`, `findings: []`).
 - Executed `git diff --check` -> exit `0`.
+
+### 2026-11-27 — Phase 01: Baseline Audit, Safe Mocking & Characterization Tests
+- Added the Phase 01 contract, updated phase tracking, and added a deterministic authority protocol harness plus source-extracted characterization and audit tests. The staged baseline script was not modified.
+- Ran python3 -m pytest tests/ -v -> exit 0, 17 passed (pytest 9.2.0, Python 3.13.15). pynput was absent (importlib.util.find_spec returned None). The suite passed because it parses or extracts bounded definitions instead of importing the baseline module.
+- Ran python3 scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
+- Ran python3 scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Ran git diff --check -> exit 0. Git emitted only working-copy LF-to-CRLF notices for text files.
+- Checked 7월 22일.py -> SHA-256 6A0F5E9F1A1D41C31517FF4EC27B535E3B92E8777987485A1147F95FA434ACB6; git diff --exit-code -- 7월 22일.py returned 0.
+
+#### 1:1 Proven vs Unproven / Fail-Closed Audit
+
+| Required claim | Proven / observed verification result | Unproven or fail-closed result |
+| :--- | :--- | :--- |
+| Dual-stream network and online TD(0) characterization | The network and learner test passed. Extracted code accepts 14 state values and 20x17 observations, outputs 10 actions, and uses SmoothL1, clip norm 1.0, epsilon 0.99 to minimum 0.05, and a 500-step target sync. | Full baseline startup and 500-step training were not run. Target synchronization was checked statically, not through 500 training updates. |
+| Environment, intervention, shaping, debounce, and handoff delay | Extracted GameEnv, on_human_input, and resume_bot passed with fake time and keyboard. Tests observe score -20, risk +69, score minus 0.5 times risk_score, a restartable 4.0-second timer, and a 0.5-second post-handoff delay. | Live simultaneous human/agent activity was not executed. Runtime race outcomes remain untested and fail-closed. |
+| Abstract time-series schema and dispatch boundary | Static checks and MockObservation tests passed for 11 key values + 4 mouse values + 2 metadata values, 20 steps at 0.1 seconds, and a 14-value state. Action dispatch reached only RecordingKeyboard. | Real OS/device observations and live action dispatch were not run. |
+| Authority typestate and safety invariants | Eight mock protocol tests passed. Only Armed dispatches, human input revokes authority, the quiet timer restarts, cooldown blocks dispatch, and shutdown checkpoints once from every nonterminal state. | The prototype has no explicit typestate. resume_bot sets active true while the 0.5-second timestamp gate remains in effect, so equivalence to a distinct HandOffCooldown state is fail-closed pending refactor. |
+| active=False online-learning credit mismatch | Static control-flow test and extracted learner test passed. main_loop calls online_learn outside its active dispatch block, and an update occurs with mocked env.active false. | The live loop and resulting model behavior were not run. |
+| simulating / env.lock sleep race | Static audit passed. Input callbacks read shared simulating outside a protecting lock, while execute_action_internally sleeps inside env.lock. | A real thread interleaving was not exercised. Race manifestation and timing remain untested and fail-closed. |
+| Cross-thread Tk calls | Static callback-path test passed for listener/timer callbacks reaching root.after. Scheduling behavior was exercised only through MockTkScheduler. | No Tk window, event loop, or live thread interaction was started. Toolkit runtime behavior remains untested. |
+| torch.load safety and checkpoint schema | Static audit passed. torch.load has no weights_only keyword and its result flows directly to load_state_dict without schema validation. | No persisted checkpoint, malformed file, or untrusted payload was loaded. |
+| update_raw_state wiring and 14-D validation | Extracted environment test confirmed 14 values update state and 13 values are ignored. Static audit found no call site for update_raw_state and no explicit dimensional check in model forward. | No live state producer exists in the tested path. Malformed inputs reaching a running model were not exercised. |
+
+#### Verification After the Evidence Record
+
+- Re-ran python3 scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
+- Re-ran python3 scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Re-ran git diff --check -> exit 0. Git emitted only working-copy LF-to-CRLF notices for text files.
