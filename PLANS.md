@@ -13,3 +13,7 @@ Living execution plan (ExecPlan) for phased, human-gated development of the `7ì›
    - Objective: Separate pure environment and learning logic, capability-based OS sensor/controller adapters, presentation, authority, and the entrypoint while preserving the characterized behavioral baseline.
    - Status: `Complete` on `phase-02-modular-refactoring`; contract: `harness/build/phase-02-modular-refactoring.md`.
    - Tracking: modular implementation and regression tests are complete. Observed verification output and the Proven vs Unproven / Fail-Closed table are recorded in `harness/build-log.md`.
+4. **Phase 03 â€” Two-Track Statistical Hardening**
+   - Objective: Add an offline CLI, empirical behavior fitting and held-out evaluation, behavioral-integrity diagnostics and calibration, bounded telemetry/state adapters, tagged Win32 adapters, and versioned shadow-validated checkpoint recovery while preserving Phase 02 safety gates.
+   - Status: `Complete on phase-03-two-track-statistical-hardening`; contract: `harness/build/phase-03-two-track-statistical-hardening.md`.
+   - Tracking: 55 automated tests pass. Both CLI help entrypoints exit 0. The external temporary-directory smoke completed simulation, model fitting, separate-session audit, and replay with valid JSON artifacts and all zero exit codes. Final workspace-verifier and diff-check results are recorded in `harness/build-log.md`.

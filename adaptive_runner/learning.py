@@ -6,8 +6,10 @@ import math
 import os
 import random
 import threading
+import copy
 from collections import deque
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -32,6 +34,18 @@ from .config import (
 
 class CheckpointValidationError(ValueError):
     """A checkpoint does not match the active model schema."""
+
+
+@dataclass(frozen=True)
+class ShadowCheckpoint:
+    model_state: Mapping[str, Tensor]
+    target_state: Mapping[str, Tensor]
+    optimizer_state: Mapping[str, object] | None
+    epsilon: float
+    update_steps: int
+    torch_rng_state: Tensor | None
+    python_rng_state: object | None
+    legacy_weights_only: bool = False
 
 
 def _checked_tensor(value: object, name: str) -> Tensor:
@@ -131,7 +145,9 @@ class DualStreamOnlineAgent:
         self.time_series_buffer.extend([[0.0] * TIME_SERIES_DIM for _ in range(TIME_STEPS)])
         self.checkpoint_path = Path(checkpoint_path)
         self._checkpoint_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self.load_model()
+        self._last_valid_checkpoint = self._capture_checkpoint()
 
     def append_observation(self, values: Sequence[object]) -> None:
         observation = _checked_tensor(values, "observation")
@@ -208,30 +224,54 @@ class DualStreamOnlineAgent:
         if following_sequence.ndim == 2:
             following_sequence = following_sequence.unsqueeze(0)
 
-        current_q = self.q_net(current_state, current_sequence)[:, action_idx]
-        with torch.no_grad():
-            next_q = self.target_net(following_state, following_sequence).max(dim=1).values
-            reward_tensor = torch.full_like(next_q, float(reward))
-            target_q = reward_tensor + self.gamma * next_q
+        with self._state_lock:
+            current_q = self.q_net(current_state, current_sequence)[:, action_idx]
+            with torch.no_grad():
+                next_q = self.target_net(following_state, following_sequence).max(dim=1).values
+                reward_tensor = torch.full_like(next_q, float(reward))
+                target_q = reward_tensor + self.gamma * next_q
 
-        loss = nn.SmoothL1Loss()(current_q, target_q)
-        self.optimizer.zero_grad()
-        loss.backward()
-        nn.utils.clip_grad_norm_(self.q_net.parameters(), max_norm=GRADIENT_CLIP_NORM)
-        self.optimizer.step()
-        self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
-        self.update_steps += 1
-        if self.update_steps % TARGET_SYNC_INTERVAL == 0:
-            self.target_net.load_state_dict(self.q_net.state_dict())
+            loss = nn.SmoothL1Loss()(current_q, target_q)
+            if not torch.isfinite(loss).item():
+                self.rollback_to_last_valid_checkpoint()
+                raise FloatingPointError("TD(0) loss became non-finite")
+            self.optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(self.q_net.parameters(), max_norm=GRADIENT_CLIP_NORM)
+            self.optimizer.step()
+            if not self._training_state_is_finite():
+                self.rollback_to_last_valid_checkpoint()
+                raise FloatingPointError("model or optimizer diverged during TD(0) update")
+            self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
+            self.update_steps += 1
+            if self.update_steps % TARGET_SYNC_INTERVAL == 0:
+                self.target_net.load_state_dict(self.q_net.state_dict())
+            self._last_valid_checkpoint = self._capture_checkpoint()
 
     def save_model(self) -> None:
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = self.checkpoint_path.with_name(
             f".{self.checkpoint_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
-        with self._checkpoint_lock:
+        with self._state_lock, self._checkpoint_lock:
             try:
-                torch.save(self.q_net.state_dict(), temporary_path)
+                payload = {
+                    "schema_version": 2,
+                    "schema": {
+                        "state_dim": STATE_DIM,
+                        "time_steps": TIME_STEPS,
+                        "time_series_dim": TIME_SERIES_DIM,
+                        "action_dim": len(ACTIONS),
+                    },
+                    "model_state": self.q_net.state_dict(),
+                    "target_state": self.target_net.state_dict(),
+                    "optimizer_state": self.optimizer.state_dict(),
+                    "update_steps": self.update_steps,
+                    "epsilon": self.epsilon,
+                    "torch_rng_state": torch.get_rng_state(),
+                    "python_rng_state": random.getstate(),
+                }
+                torch.save(payload, temporary_path)
                 os.replace(temporary_path, self.checkpoint_path)
             except Exception:
                 if temporary_path.exists():
@@ -250,11 +290,140 @@ class DualStreamOnlineAgent:
         except Exception as exc:
             raise CheckpointValidationError(f"could not load checkpoint {self.checkpoint_path}") from exc
 
-        self._validate_state_dict(payload)
-        self.q_net.load_state_dict(payload, strict=True)
-        self.target_net.load_state_dict(self.q_net.state_dict(), strict=True)
-        self.epsilon = self.epsilon_min
+        candidate = self.validate_checkpoint_candidate(payload)
+        if candidate.legacy_weights_only:
+            self.q_net.load_state_dict(candidate.model_state, strict=True)
+            self.target_net.load_state_dict(candidate.model_state, strict=True)
+            return True
+        self._apply_shadow_checkpoint(candidate)
         return True
+
+    def validate_checkpoint_candidate(self, payload: object) -> ShadowCheckpoint:
+        """Validate all candidate state in isolated models before active mutation."""
+        if isinstance(payload, Mapping) and "schema_version" not in payload:
+            self._validate_state_dict(payload)
+            return ShadowCheckpoint(
+                model_state=_clone_state_dict(payload),
+                target_state=_clone_state_dict(payload),
+                optimizer_state=None,
+                epsilon=self.epsilon,
+                update_steps=self.update_steps,
+                torch_rng_state=None,
+                python_rng_state=None,
+                legacy_weights_only=True,
+            )
+        if not isinstance(payload, Mapping) or payload.get("schema_version") != 2:
+            raise CheckpointValidationError("checkpoint version is unsupported")
+        expected_schema = {
+            "state_dim": STATE_DIM,
+            "time_steps": TIME_STEPS,
+            "time_series_dim": TIME_SERIES_DIM,
+            "action_dim": len(ACTIONS),
+        }
+        if payload.get("schema") != expected_schema:
+            raise CheckpointValidationError("checkpoint metadata does not match the active model")
+        self._validate_state_dict(payload.get("model_state"))
+        self._validate_state_dict(payload.get("target_state"))
+        epsilon = payload.get("epsilon")
+        update_steps = payload.get("update_steps")
+        if not isinstance(epsilon, (int, float)) or isinstance(epsilon, bool) or not math.isfinite(epsilon):
+            raise CheckpointValidationError("checkpoint epsilon is invalid")
+        if not self.epsilon_min <= float(epsilon) <= 1.0:
+            raise CheckpointValidationError("checkpoint epsilon is outside the supported range")
+        if isinstance(update_steps, bool) or not isinstance(update_steps, int) or update_steps < 0:
+            raise CheckpointValidationError("checkpoint update count is invalid")
+        optimizer_state = payload.get("optimizer_state")
+        if not isinstance(optimizer_state, Mapping):
+            raise CheckpointValidationError("checkpoint optimizer state is missing")
+        with torch.random.fork_rng(devices=[]):
+            shadow_model = DualStreamFusionNet()
+            shadow_target = DualStreamFusionNet()
+            shadow_model.load_state_dict(payload["model_state"], strict=True)
+            shadow_target.load_state_dict(payload["target_state"], strict=True)
+            shadow_optimizer = optim.Adam(shadow_model.parameters(), lr=LEARNING_RATE)
+            try:
+                shadow_optimizer.load_state_dict(optimizer_state)
+            except Exception as exc:
+                raise CheckpointValidationError("checkpoint optimizer state is invalid") from exc
+        for state in shadow_optimizer.state.values():
+            for value in state.values():
+                if isinstance(value, Tensor) and not torch.isfinite(value).all().item():
+                    raise CheckpointValidationError("checkpoint optimizer contains non-finite values")
+        torch_rng = payload.get("torch_rng_state")
+        if not isinstance(torch_rng, Tensor) or torch_rng.dtype is not torch.uint8 or torch_rng.ndim != 1:
+            raise CheckpointValidationError("checkpoint torch RNG state is invalid")
+        python_rng = payload.get("python_rng_state")
+        _validate_python_rng_state(python_rng)
+        return ShadowCheckpoint(
+            model_state=_clone_state_dict(payload["model_state"]),
+            target_state=_clone_state_dict(payload["target_state"]),
+            optimizer_state=copy.deepcopy(dict(optimizer_state)),
+            epsilon=float(epsilon),
+            update_steps=update_steps,
+            torch_rng_state=torch_rng.clone(),
+            python_rng_state=copy.deepcopy(python_rng),
+        )
+
+    def restore_checkpoint_candidate(self, payload: object) -> ShadowCheckpoint:
+        candidate = self.validate_checkpoint_candidate(payload)
+        self._apply_shadow_checkpoint(candidate)
+        self._last_valid_checkpoint = self._capture_checkpoint()
+        return candidate
+
+    def rollback_to_last_valid_checkpoint(self) -> None:
+        candidate = getattr(self, "_last_valid_checkpoint", None)
+        if candidate is not None:
+            self._apply_shadow_checkpoint(candidate)
+
+    def _capture_checkpoint(self) -> ShadowCheckpoint:
+        return ShadowCheckpoint(
+            model_state=_clone_state_dict(self.q_net.state_dict()),
+            target_state=_clone_state_dict(self.target_net.state_dict()),
+            optimizer_state=copy.deepcopy(self.optimizer.state_dict()),
+            epsilon=float(self.epsilon),
+            update_steps=int(self.update_steps),
+            torch_rng_state=torch.get_rng_state().clone(),
+            python_rng_state=copy.deepcopy(random.getstate()),
+        )
+
+    def _training_state_is_finite(self) -> bool:
+        for network in (self.q_net, self.target_net):
+            if any(not torch.isfinite(value).all().item() for value in network.state_dict().values()):
+                return False
+        for state in self.optimizer.state.values():
+            for value in state.values():
+                if isinstance(value, Tensor) and not torch.isfinite(value).all().item():
+                    return False
+        return True
+
+    def _apply_shadow_checkpoint(self, candidate: ShadowCheckpoint) -> None:
+        model_backup = _clone_state_dict(self.q_net.state_dict())
+        target_backup = _clone_state_dict(self.target_net.state_dict())
+        optimizer_backup = copy.deepcopy(self.optimizer.state_dict())
+        scalar_backup = (self.epsilon, self.update_steps)
+        torch_rng_backup = torch.get_rng_state()
+        python_rng_backup = random.getstate()
+        try:
+            with self._state_lock:
+                self.q_net.load_state_dict(candidate.model_state, strict=True)
+                self.target_net.load_state_dict(candidate.target_state, strict=True)
+                if candidate.optimizer_state is not None:
+                    self.optimizer.load_state_dict(candidate.optimizer_state)
+                self.epsilon = candidate.epsilon
+                self.update_steps = candidate.update_steps
+                if candidate.torch_rng_state is not None:
+                    torch.set_rng_state(candidate.torch_rng_state)
+                if candidate.python_rng_state is not None:
+                    random.setstate(candidate.python_rng_state)
+        except Exception:
+            with self._state_lock:
+                self.q_net.load_state_dict(model_backup, strict=True)
+                self.target_net.load_state_dict(target_backup, strict=True)
+                self.optimizer.load_state_dict(optimizer_backup)
+                self.epsilon, self.update_steps = scalar_backup
+                torch.set_rng_state(torch_rng_backup)
+                random.setstate(python_rng_backup)
+            raise
 
     def _validate_state_dict(self, payload: object) -> None:
         if not isinstance(payload, Mapping):
@@ -274,3 +443,16 @@ class DualStreamOnlineAgent:
                 raise CheckpointValidationError(f"checkpoint tensor {name} has an incompatible schema")
             if not torch.isfinite(value).all().item():
                 raise CheckpointValidationError(f"checkpoint tensor {name} contains non-finite values")
+
+
+def _clone_state_dict(payload: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    return {str(name): value.detach().clone() for name, value in payload.items()}
+
+
+def _validate_python_rng_state(state: object) -> None:
+    if not isinstance(state, tuple) or len(state) != 3:
+        raise CheckpointValidationError("checkpoint Python RNG state is invalid")
+    try:
+        random.Random().setstate(state)
+    except (TypeError, ValueError) as exc:
+        raise CheckpointValidationError("checkpoint Python RNG state is invalid") from exc

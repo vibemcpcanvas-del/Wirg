@@ -14,7 +14,7 @@ from adaptive_runner.adapters import (
 from adaptive_runner.application import RunnerApplication
 from adaptive_runner.authority import AuthorityState, ControlAuthority, InvalidTransition
 from adaptive_runner.config import ACTIONS, REWARD_MAXIMUM, REWARD_MINIMUM, TIME_SERIES_DIM, TIME_STEPS
-from adaptive_runner.environment import GameEnv
+from adaptive_runner.environment import GameEnv, ObservationStatus, StateObservation
 from adaptive_runner.learning import DualStreamFusionNet, DualStreamOnlineAgent
 from adaptive_runner.presentation import PresentationEvent, ThreadSafePresentationQueue
 
@@ -230,7 +230,7 @@ def test_shutdown_remains_terminal_when_checkpoint_save_fails():
 def test_online_agent_preserves_td0_hyperparameters_and_requires_authority(tmp_path):
     agent = DualStreamOnlineAgent(checkpoint_path=tmp_path / "model.pth")
     assert agent.epsilon == pytest.approx(0.99)
-    assert agent.epsilon_decay == pytest.approx(0.99)
+    assert agent.epsilon_decay == pytest.approx(0.99995)
     assert agent.epsilon_min == pytest.approx(0.05)
     assert agent.action_dim == len(ACTIONS) == 10
     with pytest.raises(PermissionError):
@@ -253,7 +253,7 @@ def test_checkpoint_load_uses_safe_mode_and_validates_schema(tmp_path, monkeypat
     monkeypatch.setattr(torch, "load", tracked_load)
     loaded = DualStreamOnlineAgent(checkpoint_path=checkpoint)
     assert load_calls == [{"map_location": "cpu", "weights_only": True}]
-    assert loaded.epsilon == pytest.approx(0.05)
+    assert loaded.epsilon == pytest.approx(0.99)
 
     malformed = tmp_path / "malformed.pth"
     torch.save({"wrong": torch.zeros(1)}, malformed)
@@ -412,25 +412,25 @@ def test_application_dispatch_and_learning_are_limited_to_authorized_armed_steps
 
     application.arm()
     application.step()
-    assert controller.actions == ["WAIT"]
+    assert [action.action_id for action in controller.actions] == ["WAIT"]
     assert agent.learned == []
 
     clock.advance(0.05)
     application.step()
-    assert agent.learned == [(ACTIONS.index("WAIT"), pytest.approx(0.1))]
+    assert agent.learned == []
 
     application.human_input()
     clock.advance(4.0)
     application.step()
     assert application.authority.state is AuthorityState.HANDOFF_COOLDOWN
-    assert controller.actions == ["WAIT"]
-    assert len(agent.learned) == 1
+    assert [action.action_id for action in controller.actions] == ["WAIT"]
+    assert agent.learned == []
 
     clock.advance(0.5)
     application.step()
     assert application.authority.state is AuthorityState.ARMED
-    assert controller.actions == ["WAIT", "WAIT"]
-    assert len(agent.learned) == 1
+    assert [action.action_id for action in controller.actions] == ["WAIT", "WAIT"]
+    assert agent.learned == []
 
     application.shutdown()
     application.shutdown()
@@ -469,7 +469,7 @@ def test_application_clips_online_reward_to_the_characterized_range(score_change
         sensor=FakeSensor(),
         controller=FakeController(),
         presentation=FakePresentation(),
-        state_feeder=SimpleNamespace(read=lambda: (0.0,) * 14),
+        state_feeder=SimpleNamespace(read=lambda: StateObservation((0.0,) * 14, clock.now, ObservationStatus.VALID, score_change)),
         environment=env,
         agent=agent,
         clock=clock,
@@ -477,8 +477,6 @@ def test_application_clips_online_reward_to_the_characterized_range(score_change
     )
     application.arm()
     application.step()
-    with env.lock:
-        env.state.score += score_change
     clock.advance(0.05)
     application.step()
     assert agent.learned[0][1] == expected_reward
@@ -503,11 +501,11 @@ def test_manually_disarmed_steps_do_not_dispatch_or_learn():
     application.disarm()
     clock.advance(0.05)
     application.step()
-    assert controller.actions == ["WAIT"]
+    assert [action.action_id for action in controller.actions] == ["WAIT"]
     assert agent.learned == []
 
 
-def test_human_takeover_serializes_against_an_in_flight_authorized_step():
+def test_human_takeover_revokes_an_in_flight_authorization_without_waiting():
     authority = ControlAuthority(FakeClock())
     authority.arm()
     step_entered = threading.Event()
@@ -515,14 +513,18 @@ def test_human_takeover_serializes_against_an_in_flight_authorized_step():
     human_started = threading.Event()
     takeover_finished = threading.Event()
     completed_actions: list[str] = []
+    invalidated: list[bool] = []
 
     def authorized_action() -> None:
         with authority.authorized_step() as authorization:
-            authorization.assert_current()
             step_entered.set()
             assert release_step.wait(timeout=2.0)
-            authorization.assert_current()
-            completed_actions.append("authorized")
+            try:
+                authorization.assert_current()
+            except PermissionError:
+                invalidated.append(True)
+            else:
+                completed_actions.append("authorized")
 
     def human_takeover() -> None:
         human_started.set()
@@ -535,7 +537,7 @@ def test_human_takeover_serializes_against_an_in_flight_authorized_step():
     human_thread = threading.Thread(target=human_takeover)
     human_thread.start()
     assert human_started.wait(timeout=2.0)
-    assert not takeover_finished.wait(timeout=0.05)
+    assert takeover_finished.wait(timeout=0.05)
     release_step.set()
     action_thread.join(timeout=2.0)
     human_thread.join(timeout=2.0)
@@ -543,7 +545,8 @@ def test_human_takeover_serializes_against_an_in_flight_authorized_step():
     assert not action_thread.is_alive()
     assert not human_thread.is_alive()
     assert takeover_finished.is_set()
-    assert completed_actions == ["authorized"]
+    assert completed_actions == []
+    assert invalidated == [True]
     assert authority.state is AuthorityState.HUMAN_TAKEOVER_DEBOUNCE
     with authority.authorized_step() as authorization:
         assert authorization is None

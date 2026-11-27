@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from dataclasses import dataclass, field
+from enum import Enum
 from numbers import Real
 from typing import Iterable
 
@@ -32,6 +33,26 @@ def validate_state_values(values: Iterable[object]) -> tuple[float, ...]:
             raise ValueError("state values must be finite real numbers")
         validated.append(numeric_value)
     return tuple(validated)
+
+
+class ObservationStatus(str, Enum):
+    VALID = "VALID"
+    MISSING = "MISSING"
+    STALE = "STALE"
+    INVALID = "INVALID"
+
+
+@dataclass(frozen=True)
+class StateObservation:
+    values: tuple[float, ...] | None
+    timestamp: float
+    status: ObservationStatus
+    task_reward: float | None = None
+    detail: str = ""
+
+    @classmethod
+    def missing(cls, timestamp: float, detail: str = "state source is missing") -> StateObservation:
+        return cls(None, timestamp, ObservationStatus.MISSING, detail=detail)
 
 
 @dataclass
@@ -75,16 +96,12 @@ class GameEnv:
 
     def tick(self, now: float) -> float:
         with self.lock:
-            self.state.score += 0.1
-            self.state.risk_score = max(0.0, self.state.risk_score - 0.05)
             self.state.last_tick_time = now
             return self.state.value
 
     def apply_human_intervention(self) -> None:
         with self.lock:
-            self.state.score -= 20.0
-            self.state.risk_score += 69.0
-            self.state.last_reason = "Penalty: Human Intervention"
+            self.state.last_reason = "Human input observed. Authority revoked for handoff"
 
     def sync_after_human(self, now: float, cooldown_until: float | None = None) -> None:
         with self.lock:
@@ -98,11 +115,14 @@ class GameEnv:
         with self.lock:
             return self.state.post_delay_until <= now
 
-    def record_action(self, action_name: str, now: float) -> None:
+    def record_action(self, action_name: str, now: float, inter_action_delay: float | None = None) -> None:
         if action_name not in ACTIONS:
             raise ValueError(f"unknown action: {action_name}")
+        delay = ACTION_INTERVAL_SECONDS if inter_action_delay is None else inter_action_delay
+        if not math.isfinite(delay) or not 0.0 <= delay <= 30.0:
+            raise ValueError("inter-action delay must be finite and between 0 and 30 seconds")
         with self.lock:
-            self.state.post_delay_until = now + ACTION_INTERVAL_SECONDS
+            self.state.post_delay_until = now + delay
             self.state.last_reason = f"Act: {action_name}"
 
     def value(self) -> float:

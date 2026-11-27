@@ -9,6 +9,7 @@ Source of truth for observed implementation progress and verification evidence. 
 | Phase 00 — Repository Foundation | `Complete` | `main` | 2026-11-27 | 2026-11-27 | `python3 scripts/verify_workspace.py --strict --json` (`ok: true`, 0 errors, 0 warnings), `git diff --check` (exit 0), `7월 22일.py` SHA-256 `6A0F5E9F1A1D41C31517FF4EC27B535E3B92E8777987485A1147F95FA434ACB6` | None |
 | Phase 01 — Baseline Audit, Safe Mocking & Characterization Tests | Complete | phase-01-baseline-audit-mocking | 2026-11-27 | 2026-11-27 | 17 pytest tests passed; strict workspace checks passed with 0 errors/warnings; git diff --check exit 0; baseline SHA-256 unchanged | None |
 | Phase 02 — Modular Refactoring & Safety Hardening | `Complete` | phase-02-modular-refactoring | 2026-11-27 | 2026-11-27 | pytest 37 passed; strict JSON and strict workspace verification passed with 0 errors/warnings; git diff --check exit 0 | None |
+| Phase 03 — Two-Track Statistical Hardening | `Complete` | phase-03-two-track-statistical-hardening | 2026-11-27 | 2026-11-27 | pytest 55 passed; both CLI help commands exit 0; isolated non-live sim/fit/audit/replay smoke exit 0 with inspected JSON and disjoint sessions; final strict verifier and diff-check results recorded below | None |
 
 ## Activity Log
 
@@ -75,3 +76,30 @@ Source of truth for observed implementation progress and verification evidence. 
 
 - Re-ran python3 scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
 - Re-ran git diff --check -> exit 0. Git reported only working-copy LF-to-CRLF notices for modified text files.
+
+### 2026-11-27 — Phase 03: Two-Track Statistical Hardening
+- Reviewed the Phase 02 contract, goals, verifier rules, existing module boundaries, Phase 03 modules, and all Phase 03 tests on phase-03-two-track-statistical-hardening. Preserved Phase 02 authority, validation, checkpoint, and UI/OS boundaries.
+- Corrected held-out evaluation so it requires explicit session identifiers and rejects training-session overlap. The fit command now reports the training sample count without labeling training data as held out. Audit requires a separately fitted model. Simulation session identifiers include the seed so separate deterministic runs can form disjoint training and audit sessions.
+- Corrected average precision to aggregate samples at tied score thresholds. Added regression checks for tied-score order independence and held-out session overlap. The focused Phase 03 suite passed 18 tests.
+- Ran python -B -m pytest tests/ -v -p no:cacheprovider -> exit 0, 55 passed (pytest 9.2.0, Python 3.13.15).
+- Ran python -B -m adaptive_runner --help -> exit 0. Ran python -B "7월 22일.py" --help -> exit 0.
+- Ran the non-live CLI chain in a temporary directory outside the repository. Simulated 96 training actions with seed 13, fit the model, simulated 96 held-out actions with seed 14, audited the held-out trace, and replayed it. All five CLI processes exited 0. Inspected the model JSON (schema version 1, 96 training samples), disjoint training/audit sessions (deterministic-sandbox-13 and deterministic-sandbox-14), audit JSON (96 evaluated samples, integrity trip false), and replay JSON (96 source and sampled actions). Confirmed the temporary directory was removed. No live hooks or GUI were started.
+
+#### 1:1 Proven vs Unproven / Fail-Closed
+
+| Required claim | Proven / observed verification result | Unproven or fail-closed result |
+| :--- | :--- | :--- |
+| Phase 02 model, environment, timing, authority, and reward contracts remain intact | Full regression suite passed, including dual-stream dimensions and TD(0) parameters, environment shaping and timing, Armed-step dispatch/learning authorization, takeover, checkpoint, and reward-source tests. | No long-running training session or connected game was used. Runtime reward semantics depend on an injected external task-reward source. |
+| Telemetry and 14-D external state validation | Tests passed for bounded finite telemetry features, JSONL serialization, 17-field sensor observations, and missing, invalid, stale, or future external-state rejection before dispatch or learning. | No real external state source or Windows metadata sampling was exercised. |
+| Runner-event attribution and input adapter boundaries | Mocked adapter tests passed for marker propagation, keyboard repeat isolation, callback exception isolation, exact-window controller checks, relative pointer actions, and pointer-safe Win32 ctypes prototypes. | Real hook delivery, event marker behavior under Windows, device timing, foreground changes during dispatch, and OS injection remain unverified. Live use stays gated by confirmation, exact title, and Windows. |
+| Empirical behavior model fitting and held-out evaluation | Seeded sampling, group splitting, finite sample checks, bootstrap intervals, KS/quantile metrics, and session-disjoint held-out evaluation passed. The real CLI smoke used separate seed-derived training and audit sessions. | Simulator-generated samples do not establish behavior on real participants or population-level generalization. Evaluation rejects missing or overlapping session IDs. |
+| Behavioral integrity and distinguishability metrics | Fixed-cadence and entropy-collapse detection, window scoring, AUROC, average precision, Brier score, and false-alarm calculations passed. Tied-score average precision is invariant to input ordering. | Labeled calibration in tests is synthetic. Thresholds and discrimination performance remain unvalidated against independently collected human and mechanical data. |
+| Circuit breaker, jitter, and model-health response | Application tests passed for authority lock-wait telemetry, stale-state trip behavior, operator reset, and fail-closed control. Integrity critic unit tests passed for diagnostic trip conditions. | No live workload established operational thresholds for physical-input timing or model divergence. |
+| Versioned checkpoint validation and recovery | Tests passed for safe weights_only=True loading, schema and tensor validation, optimizer/RNG round-trip, atomic candidate rejection, rollback, and legacy state-dict compatibility. | Existing user checkpoint files were unavailable for compatibility testing. |
+| CLI entrypoints and offline artifacts | Both help entrypoints exited 0. The isolated sim/fit/audit/replay chain exited 0 in every process, produced parseable artifacts with expected counts, and removed its temporary directory. | No live mode run, Tk window, or GUI event loop was started. Platform-specific live behavior remains unproven. |
+
+#### Final Verification After the Phase 03 Evidence Record
+
+- Ran python -B scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
+- Ran python -B scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Ran git diff --check -> exit 0. Git emitted only LF-to-CRLF working-copy notices for modified tracked text files.

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import queue
 import threading
-import time
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
@@ -61,7 +60,6 @@ class TkPresentation:
         self._queue = ThreadSafePresentationQueue(self._ui_thread)
         self._poll_interval_ms = poll_interval_ms
         self._closed = False
-        self._last_status_print = 0.0
         self._root = tk.Tk()
         self._root.overrideredirect(True)
         self._root.attributes("-topmost", True)
@@ -111,14 +109,6 @@ class TkPresentation:
             status = event.payload
             color = "#00FF00" if status.active else "#FF0000"
             self._canvas.itemconfig(self._dot, fill=color)
-            now = time.monotonic()
-            if now - self._last_status_print >= 0.12:
-                print(
-                    f"Hybrid AGI Online | Active: {status.active} | Score: {status.score:07.1f} "
-                    f"| Eps: {status.epsilon:.3f} | Rsn: {status.reason:30s}",
-                    end="\r",
-                )
-                self._last_status_print = now
         elif event.kind == "close":
             self._closed = True
             self._root.destroy()

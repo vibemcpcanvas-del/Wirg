@@ -59,7 +59,7 @@ def test_dual_stream_network_and_td0_update_preserve_the_baseline(monkeypatch, t
     agent = DualStreamOnlineAgent(checkpoint_path=tmp_path / "absent.pth")
     assert agent.epsilon == INITIAL_EPSILON == 0.99
     assert agent.epsilon_min == MINIMUM_EPSILON == 0.05
-    assert agent.epsilon_decay == EPSILON_DECAY == 0.99
+    assert agent.epsilon_decay == EPSILON_DECAY == 0.99995
     assert agent.action_dim == len(ACTIONS) == 10
     assert not hasattr(agent, "replay_buffer")
     assert TARGET_SYNC_INTERVAL == 500
@@ -73,7 +73,7 @@ def test_dual_stream_network_and_td0_update_preserve_the_baseline(monkeypatch, t
         agent.online_learn(state, sequence, 0, 1.0, state, sequence, authorization)
 
     assert agent.update_steps == 500
-    assert agent.epsilon == pytest.approx(0.99 * 0.99)
+    assert agent.epsilon == pytest.approx(0.99 * EPSILON_DECAY)
     assert clipped_norms == [1.0]
     assert all(
         torch.equal(q_value, target_value)
@@ -90,11 +90,11 @@ def test_environment_preserves_score_risk_and_action_timing_behavior():
     assert env.get_state_values() == tuple(float(value) for value in range(14))
 
     env.state.risk_score = 1.0
-    assert env.tick(10.0) == pytest.approx(0.1 - 0.5 * 0.95)
+    assert env.tick(10.0) == pytest.approx(-0.5)
     env.apply_human_intervention()
-    assert env.snapshot().score == pytest.approx(-19.9)
-    assert env.snapshot().risk_score == pytest.approx(69.95)
-    assert env.value() == pytest.approx(-54.875)
+    assert env.snapshot().score == 0.0
+    assert env.snapshot().risk_score == pytest.approx(1.0)
+    assert env.value() == pytest.approx(-0.5)
 
     env.record_action("TELEPORT", 20.0)
     assert env.snapshot().post_delay_until == pytest.approx(20.35)
@@ -151,5 +151,14 @@ def test_entrypoint_and_presentation_runtime_keep_side_effects_at_boundaries():
 def test_compatibility_entrypoint_import_does_not_start_the_runtime():
     namespace = runpy.run_path(str(ROOT / "7월 22일.py"), run_name="adaptive_runner_test_import")
     assert callable(namespace["main"])
+    assert set(namespace["__all__"]) == {
+        "ACTIONS",
+        "DualStreamFusionNet",
+        "DualStreamOnlineAgent",
+        "GameEnv",
+        "RunnerGameState",
+        "main",
+    }
+    assert all(name in namespace for name in namespace["__all__"])
     assert "root" not in namespace
     assert "kb_listener" not in namespace

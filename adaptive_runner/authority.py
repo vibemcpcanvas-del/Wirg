@@ -45,11 +45,9 @@ class ArmedStep:
 class ControlAuthority:
     """Owns authority state and serializes state changes with authorized work.
 
-    Lock order is authority -> environment. Sensor locks are acquired and
-    released before callbacks request authority changes. The authority lock
-    serializes each short controller settle interval, while env.lock is never
-    held during controller calls or sleeps. Presentation events are posted
-    through a thread-safe queue, never applied to the UI here.
+    Sensor locks are released before callbacks request authority changes.
+    Authorization checks hold the lock only while validating a generation.
+    Learning, controller calls, and waits run without the authority lock.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -104,6 +102,18 @@ class ControlAuthority:
             self._deadline = None
             self._generation += 1
 
+    def toggle_arm(self) -> AuthorityState:
+        """Atomically toggle manual arming while respecting takeover timers."""
+        with self._lock:
+            if self._state is AuthorityState.DISARMED:
+                self._state = AuthorityState.ARMED
+                self._generation += 1
+            elif self._state is AuthorityState.ARMED:
+                self._state = AuthorityState.DISARMED
+                self._deadline = None
+                self._generation += 1
+            return self._state
+
     def human_input(self, now: float | None = None) -> bool:
         event_time = self._clock() if now is None else now
         with self._lock:
@@ -150,30 +160,29 @@ class ControlAuthority:
             self._state = AuthorityState.SHUTDOWN_CHECKPOINT
             self._deadline = None
             self._generation += 1
-            save_checkpoint()
-            return True
+        save_checkpoint()
+        return True
 
     @contextmanager
     def authorized_step(self) -> Iterator[ArmedStep | None]:
-        self._lock.acquire()
-        if self._state is not AuthorityState.ARMED:
-            self._lock.release()
-            yield None
-            return
-
-        owner = threading.get_ident()
-        if self._step_owner is not None:
-            self._lock.release()
-            self.fail_closed()
-            raise RuntimeError("nested authorized steps are not allowed")
-        self._step_owner = owner
-        token = ArmedStep(self)
+        with self._lock:
+            if self._state is not AuthorityState.ARMED:
+                token = None
+                owner = None
+            else:
+                owner = threading.get_ident()
+                if self._step_owner is not None:
+                    raise RuntimeError("nested or concurrent authorized steps are not allowed")
+                self._step_owner = owner
+                token = ArmedStep(self)
         try:
             yield token
         finally:
-            token._invalidate()
-            self._step_owner = None
-            self._lock.release()
+            if token is not None and owner is not None:
+                token._invalidate()
+                with self._lock:
+                    if self._step_owner == owner:
+                        self._step_owner = None
 
     def _is_armed_by_current_step(self, owner: int, generation: int) -> bool:
         with self._lock:
