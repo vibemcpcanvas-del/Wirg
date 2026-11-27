@@ -20,3 +20,6 @@ Living execution plan (ExecPlan) for phased, human-gated development of the `7�
 5. **Phase 04 — User Keymap and Delivery**
    - Objective: Add validated immutable keymaps across CLI, adapters, and sensors, report replayed-trace integrity metrics, and document offline and live-mode boundaries.
    - Status: Complete on phase-04-user-keymap-and-delivery; contract: harness/build/phase-04-user-keymap-and-delivery.md.
+6. **Phase 05 — Verification Simulator Delivery**
+   - Objective: Deliver a standalone deterministic I/O simulator and IPC layer, an end-user adaptive keymap and verification studio, sandbox CLI integration, and user documentation.
+   - Status: Complete on phase-05-verification-simulator-delivery. Parts 1A/1B, 2A, and 2B are verified. Delivery contract and evidence: harness/build/phase-05-verification-simulator-delivery.md and harness/build-log.md.

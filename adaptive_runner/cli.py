@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import platform
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Sequence
@@ -27,12 +29,13 @@ from .config import KeymapConfig, default_keymap, load_keymap
 from .integrity_critic import IntegrityCritic, score_integrity_windows
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, include_sandbox: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="adaptive_runner",
         description="Offline statistical input research and behavioral-integrity runner.",
     )
-    parser.add_argument("--mode", choices=("sim", "fit", "audit", "replay", "live"), default="sim")
+    modes = ("sim", "fit", "audit", "replay", "live")
+    parser.add_argument("--mode", choices=modes + (("sandbox",) if include_sandbox else ()), default="sim")
     parser.add_argument("--keymap", type=Path, help="JSON keymap configuration")
     parser.add_argument(
         "--print-default-keymap",
@@ -51,11 +54,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps", type=int, default=96, help="Number of deterministic sandbox actions or live loop interval budget")
     parser.add_argument("--confirm-live", action="store_true", help="Confirm live input in an authorized local test environment")
     parser.add_argument("--authorized-window", help="Exact foreground title of the authorized local test window")
+    if include_sandbox:
+        parser.add_argument("--title", default="Adaptive Runner Verification Sandbox", help="Sandbox window title")
+        parser.add_argument("--host", type=_loopback_host, default="127.0.0.1", help="Loopback IPC bind host")
+        parser.add_argument("--port", type=_port, default=0, help="Sandbox IPC port from 0 through 65535")
+        parser.add_argument("--enable-ipc", action="store_true", help="Enable loopback TCP IPC for the sandbox")
+        parser.add_argument("--state-output", type=Path, help="Append live 14-D sandbox observations to JSONL")
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
+def main(argv: Sequence[str] | None = None, *, include_sandbox: bool = True) -> int:
+    parser = build_parser(include_sandbox=include_sandbox)
     args = parser.parse_args(argv)
     try:
         if args.print_default_keymap:
@@ -68,6 +77,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps({"keymap": str(args.output)}, sort_keys=True))
             return 0
         keymap = load_keymap(args.keymap) if args.keymap else default_keymap()
+        if args.mode == "sandbox":
+            from .sandbox_app import launch_sandbox
+
+            launch_sandbox(
+                keymap=keymap, title=args.title, host=args.host,
+                ipc_port=args.port if args.enable_ipc else None,
+                state_output=args.state_output,
+            )
+            return 0
         if args.mode == "sim":
             return _run_sim(args)
         if args.mode == "fit":
@@ -79,6 +97,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_live(args, parser, keymap)
     except (OSError, TypeError, ValueError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
+
+
+def main_sandbox(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if not any(value == "--mode" or value.startswith("--mode=") for value in arguments):
+        arguments[:0] = ["--mode", "sandbox"]
+    return main(arguments)
+
+
+def _port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 through 65535") from exc
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be from 0 through 65535")
+    return port
+
+
+def _loopback_host(value: str) -> str:
+    if value.casefold() == "localhost":
+        return value
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("sandbox IPC host must be a loopback address") from exc
+    if address.version != 4 or not address.is_loopback:
+        raise argparse.ArgumentTypeError("sandbox IPC host must be an IPv4 loopback address")
+    return value
 
 
 def _run_sim(args: argparse.Namespace) -> int:

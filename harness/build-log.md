@@ -12,6 +12,8 @@ Source of truth for observed implementation progress and verification evidence. 
 | Phase 03 — Two-Track Statistical Hardening | `Complete` | phase-03-two-track-statistical-hardening | 2026-11-27 | 2026-11-27 | pytest 55 passed; both CLI help commands exit 0; isolated non-live sim/fit/audit/replay smoke exit 0 with inspected JSON and disjoint sessions; final strict verifier and diff-check results recorded below | None |
 | Phase 04 — User Keymap and Delivery | `Complete` | phase-04-user-keymap-and-delivery | 2026-11-27 | 2026-11-27 | 82 pytest tests passed, CLI help exited 0, custom-keymap sim/fit/audit/replay smoke exited 0 with temporary directory removed, strict verifiers passed with 0 errors and warnings, git diff --check exited 0 | None |
 
+| Phase 05 — Verification Simulator Delivery (Layer 1) | In progress (Layer 1 complete) | phase-05-verification-simulator-delivery | 2026-11-27 | — | Part 1A + Part 1B Layer 1 results recorded below | Layer 2 remains separately scoped |
+
 ## Activity Log
 
 <!-- Append timestamped entries with observed command evidence only. -->
@@ -126,3 +128,52 @@ Source of truth for observed implementation progress and verification evidence. 
 - Ran `python -B scripts/verify_workspace.py --strict --json` -> exit 0 (`ok: true`, 0 errors, 0 warnings, empty findings).
 - Ran `python -B scripts/verify_workspace.py --strict` -> exit 0 (`PASS`, errors=0, warnings=0).
 - Ran `git diff --check` -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for modified tracked text files.
+### 2026-11-27 — Phase 05 Parts 1A + 1B: Standalone I/O Simulator Layer 1
+- Preserved the existing uncommitted Part 1A core, IPC, tests, and package registration on phase-05-verification-simulator-delivery.
+- Added TDD regressions for all-module import isolation, synthetic controller event parity and telemetry, CLI help, stdio request handling and NDJSON logging, and standalone TCP startup/shutdown. The initial Part 1B test run failed collection because io_simulator.gui did not yet exist.
+- Added the Tk-independent SandboxController, lazy-imported generic Tk target window with loopback IPC queue draining, standalone window/stdio/TCP CLI, console entry point, and optional event log. Simulator operations are synchronized for shared UI and IPC access.
+- Focused Layer 1 verification passed 17 tests. Tests did not create a Tk window or run a mainloop and did not invoke OS input hooks.
+- Ran python -B -m pytest tests/ -v -p no:cacheprovider -> exit 0, 104 passed (pytest 9.2.0, Python 3.13.15).
+- Ran python -B scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Ran git diff --check -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for PLANS.md, harness/build-log.md, and pyproject.toml.
+
+### 2026-11-27 — Phase 05 Part 2A: Layer 2 Bridge and Keymap Customizer
+- Added bridge and customizer regressions first. Initial focused runs failed collection while the requested Layer 2 modules were absent.
+- Implemented Tk/Layer 1 key normalization and role resolution, bounded 14-value telemetry observations, reward-delta JSONL output, and atomic UTF-8 keymap session save/load. No `io_simulator/` files were changed.
+- Focused Phase 05 Part 2A tests passed 18 tests. They exercised simulator-to-controller dispatch parity, custom bindings, unmapped and control/noise/pointer roles, timing, JSONL/external-state parity, and rejected customizer edits.
+- Ran `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 122 passed (pytest 9.2.0, Python 3.13.15).
+- Ran `python -B scripts/verify_workspace.py --strict` -> exit 0, PASS (errors=0, warnings=0).
+- Ran `git diff --check` -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for PLANS.md, harness/build-log.md, and pyproject.toml.
+- Tests used deterministic simulator events and mocked controller dispatch. No Tk mainloop, real Win32 injection, or OS hooks ran.
+- Consolidated the focused regressions while retaining all acceptance cases. The final focused run passed 13 tests, and the final full-suite run passed 117 tests.
+- Final `python -B scripts/verify_workspace.py --strict` passed with 0 errors and 0 warnings. Final `git diff --check` exited 0 with the same informational line-ending notices.
+- Re-ran the full suite after adding duplicate-code validation to customizer initialization and load. The final observed result remained 117 passed, with strict verification passing and `git diff --check` exiting 0.
+
+### 2026-11-27 — Phase 05 Part 2B: End-User Sandbox Studio and Delivery
+
+- TDD Red was observed when the new test module failed collection because adaptive_runner._sandbox_controller did not yet exist. The first implementation run then had five tests pass and one conflict-message assertion fail. The controller now presents a direct key-conflict message while retaining transactional keymap behavior.
+- Added headless SandboxStudioController event telemetry, capture-to-rebind suppression, immediate bridge keymap swaps, transactional load/save/reset/test operations, event reset, configurable binding rows, and live 14-D JSONL output. Added the Tk customizer panel and AdaptiveSandboxWindow composition through the Layer 1 simulator, callbacks, and panel hook.
+- Added sandbox mode and bounded loopback IPC arguments to the Adaptive Runner CLI, the adaptive-runner-sandbox console entrypoint, and English/Korean user instructions. The compatibility entrypoint's original help string was preserved after the first full-suite run exposed its exact mode-choice assertion. adaptive_runner.cli retains the sandbox choice, and the compatibility application keeps its prior CLI surface and unchanged 7월 22일.py exports.
+- The focused tests/test_phase05_sandbox_and_cli.py run passed 7 tests. It covered resolution/timing/reward telemetry, successful capture and rejected conflict preservation, immediate binding changes and reset synchronization, save/load/test, event reset, 14-D JSONL/JsonlStateSource parity, the customized-keymap offline pipeline, sandbox help, and mocked launch arguments.
+- Final python -B -m pytest tests/ -v -p no:cacheprovider exited 0 with 124 passed on Python 3.13.15 and pytest 9.2.0. The suite did not create a Tk window or run mainloop, Win32 injection, or OS hooks.
+- A final smoke in TemporaryDirectory completed keymap export, sim, fit, held-out sim, audit, replay, and standalone io_simulator stdio IPC ping/event/snapshot/shutdown with an event log. All commands exited 0 and the temporary directory was removed on exit.
+- python -B -m adaptive_runner --mode sandbox --help exited 0 and displayed title, host, port, IPC, and state-output flags.
+- python -B scripts/verify_workspace.py --strict --json exited 0 with ok: true, 0 errors, 0 warnings, and no findings. python -B scripts/verify_workspace.py --strict exited 0 with PASS, 0 errors, and 0 warnings.
+- git diff --check exited 0. Git printed informational LF-to-CRLF working-copy notices for modified tracked text files. The branch remains uncommitted and no push was made.
+
+| Proven by observed checks | Unproven boundary |
+| --- | --- |
+| Headless event resolution, role/action, key normalization, dwell/interval, reward, capture suppression, and 14-D JSONL parity | Physical keyboard behavior and real-time event timing on Windows hardware |
+| Transactional customizer edits, conflict preservation, reset/load/save/test synchronization, and immediate next-event resolution | Visual fit, accessibility, and usability across Windows display sizes and user setups |
+| Customized keymap passed through offline sim, fit, audit, and replay | Behavior-model validity for a real application, population, or production domain |
+| Layer 1 stdio/TCP tests and temporary-directory stdio IPC event/log/shutdown smoke | IPC behavior on non-loopback networks or under third-party network policy |
+| Existing live-mode confirmation/window/model gates and mocked adapter composition tests | Real Win32 input delivery, OS-hook behavior, foreground-window races, or external application effects |
+
+### 2026-11-27 — Phase 05 Tk, IPC Timer, and Customizer View Regression Polish
+- Updated io_simulator/gui.py to ignore editable widget key events, focus the target canvas on construction, and keep a single cancellable IPC poll timer with TclError-safe teardown.
+- Updated the customizer view to synchronize selected binding values after capture, successful apply, reset, and load while preserving idle entry edits. Capture mode moves focus to its button.
+- Added mocked Tk regressions for editable-widget filtering, initial target focus, timer re-arming and cleanup, TclError teardown, and customizer synchronization. No live Tk mainloop or OS input hooks ran.
+- Ran python -B -m pytest tests/ -v -p no:cacheprovider -> exit 0, 128 passed (pytest 9.2.0, Python 3.13.15).
+- Ran python -B scripts/verify_workspace.py --strict --json -> exit 0, ok: true, 0 errors, 0 warnings, and no findings.
+- Ran python -B scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Ran git diff --check -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for existing modified tracked text files.
