@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import Callable, Iterator, Protocol, Sequence
 
 from .authority import ArmedStep
-from .config import ACTION_KEYS, ACTIONS, NOISE_KEYS, TRACKED_VK_CODES
+from .config import (
+    ACTIONS,
+    KeymapConfig,
+    default_keymap,
+    key_to_pynput_name,
+    key_to_vk,
+    normalize_virtual_key,
+)
 from .environment import GameEnv, ObservationStatus, StateObservation, validate_state_values
 
 
@@ -457,6 +464,7 @@ class Win32ControllerAdapter:
         authorized_window: str,
         attribution: EventAttribution | None = None,
         sleeper: Callable[[float], object] = time.sleep,
+        keymap: KeymapConfig | None = None,
     ) -> None:
         if not authorized_window.strip():
             raise ValueError("an authorized local test window title is required")
@@ -464,6 +472,7 @@ class Win32ControllerAdapter:
         self._authorized_window = authorized_window
         self._attribution = EventAttribution() if attribution is None else attribution
         self._sleeper = sleeper
+        self.keymap = default_keymap() if keymap is None else keymap
 
     @property
     def attribution(self) -> EventAttribution:
@@ -490,12 +499,12 @@ class Win32ControllerAdapter:
             self._api.move(action.pointer_delta[0], action.pointer_delta[1], marker)
             return
         if action.action_id == "NOISE":
-            key_name = random.choice(NOISE_KEYS)
+            key_name = random.choice(self.keymap.noise_keys)
         else:
-            key_name = ACTION_KEYS.get(action.action_id, action.action_id)
-        if key_name not in ACTION_KEYS.values() and key_name not in NOISE_KEYS:
-            if not (len(key_name) == 1 and key_name.isalpha()):
-                raise ValueError(f"unknown keyboard action: {action.action_id}")
+            try:
+                key_name = self.keymap.action_keys[action.action_id]
+            except KeyError as exc:
+                raise ValueError(f"unknown keyboard action: {action.action_id}") from exc
         self._api.key(key_name, True, marker)
         try:
             self._sleeper(action.dwell_duration)
@@ -513,9 +522,10 @@ def _kinematic_action(action_name: str) -> KinematicAction:
 class CtypesWin32InputAPI:
     """Standard-library Win32 SendInput implementation with dwExtraInfo tags."""
 
-    def __init__(self) -> None:
+    def __init__(self, keymap: KeymapConfig | None = None) -> None:
         if platform.system() != "Windows":
             raise RuntimeError("Win32 input is available only on Windows")
+        self.keymap = default_keymap() if keymap is None else keymap
         import ctypes
         from ctypes import wintypes
 
@@ -553,10 +563,6 @@ class CtypesWin32InputAPI:
             _fields_ = [("type", wintypes.DWORD), ("value", INPUTUNION)]
 
         self._input_type = INPUT
-        self._key_codes = {
-            "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27,
-            "PAGE_DOWN": 0x22,
-        }
         self._user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
         self._user32.SendInput.restype = wintypes.UINT
 
@@ -567,9 +573,7 @@ class CtypesWin32InputAPI:
         return buffer.value
 
     def key(self, key: str, pressed: bool, marker: int) -> None:
-        virtual_key = self._key_codes.get(key, ord(key.upper()) if len(key) == 1 else None)
-        if virtual_key is None:
-            raise ValueError(f"unsupported Win32 key: {key}")
+        virtual_key = key_to_vk(key)
         event = self._input_type()
         event.type = 1
         event.ki.wVk = virtual_key
@@ -607,8 +611,10 @@ class Win32SensorAdapter:
         telemetry: InputTelemetryBuffer | None = None,
         attribution: EventAttribution | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        keymap: KeymapConfig | None = None,
     ) -> None:
         self._api = api
+        self.keymap = default_keymap() if keymap is None else keymap
         self.telemetry = InputTelemetryBuffer() if telemetry is None else telemetry
         self.attribution = EventAttribution(monotonic) if attribution is None else attribution
         self._monotonic = monotonic
@@ -663,14 +669,16 @@ class Win32SensorAdapter:
             dx, dy = self._mouse_dx, self._mouse_dy
             self._mouse_dx = self._mouse_dy = 0.0
             left, right = self._left, self._right
-        vector = [1.0 if key in pressed else 0.0 for key in TRACKED_VK_CODES]
+        tracked_vks = self.keymap.tracked_vks
+        pressed_vks = {normalize_virtual_key(key) for key in pressed}
+        vector = [1.0 if key in pressed_vks else 0.0 for key in tracked_vks]
         async_pressed = context.get("pressed_vks", ())
         if isinstance(async_pressed, (tuple, list, set, frozenset)):
             active_keys = {
-                key for key in async_pressed
+                normalize_virtual_key(key) for key in async_pressed
                 if isinstance(key, int) and not isinstance(key, bool)
             }
-            vector = [1.0 if key in pressed or key in active_keys else 0.0 for key in TRACKED_VK_CODES]
+            vector = [1.0 if key in pressed_vks or key in active_keys else 0.0 for key in tracked_vks]
         vector += [math.tanh(dx / 1920.0), math.tanh(dy / 1080.0), float(left), float(right)]
         vector += [float(bool(context.get("caps_lock"))), float(bool(context.get("ime")))]
         now = self._monotonic()
@@ -693,13 +701,14 @@ class Win32SensorAdapter:
                 self._pressed.add(key)
             else:
                 self._pressed.discard(key)
-        key_name = "caps_lock" if key == 0x14 else "pause" if key == 0x13 else f"vk_{key:02x}"
+        normalized_key = normalize_virtual_key(key)
+        key_name = self.keymap.name_for_vk(normalized_key) or f"vk_{key:02x}"
         self.telemetry.record("key_down" if pressed else "key_up", now, key=key_name, marker=marker, runner_generated=runner_event)
         if not pressed or was_down or runner_event:
             return
-        if key == 0x14:
+        if normalized_key == self.keymap.arm_toggle_vk:
             self._safe_callback("on_arm_toggle")
-        elif key == 0x13:
+        elif normalized_key == self.keymap.shutdown_vk:
             self._safe_callback("on_shutdown")
         else:
             self._safe_callback("on_human_input")
@@ -734,9 +743,10 @@ class Win32SensorAdapter:
 class CtypesWin32SensorAPI:
     """Windows low-level keyboard/mouse hooks and foreground context via user32."""
 
-    def __init__(self) -> None:
+    def __init__(self, keymap: KeymapConfig | None = None) -> None:
         if platform.system() != "Windows":
             raise RuntimeError("Win32 sensor is available only on Windows")
+        self.keymap = default_keymap() if keymap is None else keymap
         import ctypes
         from ctypes import wintypes
 
@@ -862,10 +872,10 @@ class CtypesWin32SensorAPI:
         buffer = self._ctypes.create_unicode_buffer(512)
         self._user32.GetWindowTextW(foreground, buffer, len(buffer))
         return {
-            "caps_lock": bool(self._user32.GetKeyState(0x14) & 1),
+            "caps_lock": bool(self._user32.GetKeyState(key_to_vk("CAPS_LOCK")) & 1),
             "ime": bool(self._user32.GetKeyState(0x15) & 1),
             "pressed_vks": tuple(
-                code for code in TRACKED_VK_CODES
+                code for code in self.keymap.tracked_vks
                 if self._user32.GetAsyncKeyState(code) & 0x8000
             ),
             "focus_valid": bool(foreground and buffer.value),
@@ -877,6 +887,9 @@ class CtypesWin32SensorAPI:
 class WindowsMetadataSensor:
     """Reads the two Windows lock/input-method metadata capabilities."""
 
+    def __init__(self, keymap: KeymapConfig | None = None) -> None:
+        self.keymap = default_keymap() if keymap is None else keymap
+
     def read(self) -> tuple[float, float]:
         if platform.system() != "Windows":
             return 0.0, 0.0
@@ -884,7 +897,7 @@ class WindowsMetadataSensor:
             import ctypes
 
             user32 = ctypes.windll.user32
-            caps_lock = 1.0 if user32.GetKeyState(0x14) & 0x0001 else 0.0
+            caps_lock = 1.0 if user32.GetKeyState(key_to_vk("CAPS_LOCK")) & 0x0001 else 0.0
             ime_hangul = 1.0 if user32.GetKeyState(0x15) & 0x0001 else 0.0
             return caps_lock, ime_hangul
         except Exception as exc:
@@ -905,16 +918,17 @@ class PynputSensorAdapter:
         screen_width: int = 1920,
         screen_height: int = 1080,
         monotonic: Callable[[], float] = time.monotonic,
+        keymap: KeymapConfig | None = None,
     ) -> None:
         if screen_width <= 0 or screen_height <= 0:
             raise ValueError("screen dimensions must be positive")
-        self._metadata_sensor = metadata_sensor or WindowsMetadataSensor()
+        self.keymap = default_keymap() if keymap is None else keymap
+        self._metadata_sensor = metadata_sensor or WindowsMetadataSensor(self.keymap)
         self._screen_width = screen_width
         self._screen_height = screen_height
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._pressed_vks: set[int] = set()
-        self._caps_lock_down = False
         self.callback_errors = 0
         self._mouse_dx = 0.0
         self._mouse_dy = 0.0
@@ -985,7 +999,8 @@ class PynputSensorAdapter:
             left_pressed = self._left_pressed
             right_pressed = self._right_pressed
 
-        keyboard_vector = [1.0 if code in pressed else 0.0 for code in TRACKED_VK_CODES]
+        pressed_vks = {normalize_virtual_key(code) for code in pressed}
+        keyboard_vector = [1.0 if code in pressed_vks else 0.0 for code in self.keymap.tracked_vks]
         mouse_vector = [
             math.tanh((raw_dx / self._screen_width) / elapsed),
             math.tanh((raw_dy / self._screen_height) / elapsed),
@@ -1015,42 +1030,51 @@ class PynputSensorAdapter:
 
     @staticmethod
     def _key_name(key: object) -> str | None:
-        return getattr(key, "name", None)
+        name = getattr(key, "name", None)
+        if isinstance(name, str):
+            return name
+        char = getattr(key, "char", None)
+        return char if isinstance(char, str) else None
+
+    def _key_virtual_code(self, key: object) -> int | None:
+        key_name = self._key_name(key)
+        if key_name is not None:
+            try:
+                return key_to_vk(key_name)
+            except (TypeError, ValueError):
+                pass
+        virtual_key = self._virtual_key(key)
+        if isinstance(virtual_key, int) and not isinstance(virtual_key, bool):
+            return virtual_key
+        return None
 
     def _on_press(self, key: object) -> None:
-        virtual_key = self._virtual_key(key)
-        key_name = self._key_name(key)
+        virtual_key = self._key_virtual_code(key)
         if virtual_key is not None:
             with self._lock:
                 already_pressed = virtual_key in self._pressed_vks
                 self._pressed_vks.add(virtual_key)
         else:
             already_pressed = False
-        if key_name == "caps_lock":
-            with self._lock:
-                if self._caps_lock_down:
-                    already_pressed = True
-                self._caps_lock_down = True
 
         callbacks = self._callbacks
         if callbacks is None:
             return
-        if key_name == "caps_lock":
+        normalized_key = None if virtual_key is None else normalize_virtual_key(virtual_key)
+        if normalized_key == self.keymap.arm_toggle_vk:
             if not already_pressed:
                 self._safe_callback(callbacks.on_arm_toggle)
             return
-        if key_name == "pause":
-            self._safe_callback(callbacks.on_shutdown)
+        if normalized_key == self.keymap.shutdown_vk:
+            if not already_pressed:
+                self._safe_callback(callbacks.on_shutdown)
             return
         simulation = self._simulation
         if not already_pressed and simulation is not None and not simulation.is_suppressing():
             self._safe_callback(callbacks.on_human_input)
 
     def _on_release(self, key: object) -> None:
-        if self._key_name(key) == "caps_lock":
-            with self._lock:
-                self._caps_lock_down = False
-        virtual_key = self._virtual_key(key)
+        virtual_key = self._key_virtual_code(key)
         if virtual_key is not None:
             with self._lock:
                 self._pressed_vks.discard(virtual_key)
@@ -1092,6 +1116,7 @@ class PynputControllerAdapter:
         controller: object | None = None,
         keyboard_module: object | None = None,
         sleeper: Callable[[float], object] = time.sleep,
+        keymap: KeymapConfig | None = None,
     ) -> None:
         if controller is None:
             try:
@@ -1104,6 +1129,7 @@ class PynputControllerAdapter:
         self._controller = controller
         self._keyboard_module = keyboard_module
         self._sleeper = sleeper
+        self.keymap = default_keymap() if keymap is None else keymap
 
     def dispatch(
         self,
@@ -1120,9 +1146,12 @@ class PynputControllerAdapter:
         if action_name == "WAIT" or (isinstance(action, KinematicAction) and action.kind == "wait"):
             return
         if action_name == "NOISE":
-            key_name = random.choice(NOISE_KEYS)
+            key_name = random.choice(self.keymap.noise_keys)
         else:
-            key_name = ACTION_KEYS[action_name]
+            try:
+                key_name = self.keymap.action_keys[action_name]
+            except KeyError as exc:
+                raise ValueError(f"unknown action: {action_name}") from exc
         key = self._translate_key(key_name)
         dwell = action.dwell_duration if isinstance(action, KinematicAction) else 0.08
         if hasattr(self._controller, "press") and hasattr(self._controller, "release"):
@@ -1135,15 +1164,9 @@ class PynputControllerAdapter:
             self._controller.tap(key)
 
     def _translate_key(self, name: str) -> object:
-        special_keys = {
-            "UP": "up",
-            "LEFT": "left",
-            "RIGHT": "right",
-            "PAGE_DOWN": "page_down",
-        }
-        special_key = special_keys.get(name)
-        if special_key is None:
-            return name
         if self._keyboard_module is None:
             return name
-        return getattr(self._keyboard_module.Key, special_key)
+        pynput_name = key_to_pynput_name(name)
+        if len(pynput_name) == 1 and pynput_name.isalnum():
+            return pynput_name
+        return getattr(self._keyboard_module.Key, pynput_name)

@@ -17,3 +17,6 @@ Living execution plan (ExecPlan) for phased, human-gated development of the `7ì›
    - Objective: Add an offline CLI, empirical behavior fitting and held-out evaluation, behavioral-integrity diagnostics and calibration, bounded telemetry/state adapters, tagged Win32 adapters, and versioned shadow-validated checkpoint recovery while preserving Phase 02 safety gates.
    - Status: `Complete on phase-03-two-track-statistical-hardening`; contract: `harness/build/phase-03-two-track-statistical-hardening.md`.
    - Tracking: 55 automated tests pass. Both CLI help entrypoints exit 0. The external temporary-directory smoke completed simulation, model fitting, separate-session audit, and replay with valid JSON artifacts and all zero exit codes. Final workspace-verifier and diff-check results are recorded in `harness/build-log.md`.
+5. **Phase 04 â€” User Keymap and Delivery**
+   - Objective: Add validated immutable keymaps across CLI, adapters, and sensors, report replayed-trace integrity metrics, and document offline and live-mode boundaries.
+   - Status: Complete on phase-04-user-keymap-and-delivery; contract: harness/build/phase-04-user-keymap-and-delivery.md.

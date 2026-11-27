@@ -21,7 +21,14 @@ from .adapters import (
     Win32ControllerAdapter,
 )
 from .authority import AuthorityState, ControlAuthority
-from .config import ACTIONS, OBSERVATION_RATE_HZ, REWARD_MAXIMUM, REWARD_MINIMUM
+from .config import (
+    ACTIONS,
+    OBSERVATION_RATE_HZ,
+    REWARD_MAXIMUM,
+    REWARD_MINIMUM,
+    KeymapConfig,
+    default_keymap,
+)
 from .environment import GameEnv, ObservationStatus, StateObservation, validate_state_values
 from .integrity_critic import CircuitBreaker, IntegrityCritic
 from .learning import DualStreamOnlineAgent
@@ -57,6 +64,7 @@ class RunnerApplication:
         behavior_model: object | None = None,
         integrity_critic: IntegrityCritic | None = None,
         observation_max_age: float = 2.0,
+        keymap: KeymapConfig | None = None,
     ) -> None:
         if not math.isfinite(loop_interval) or loop_interval <= 0:
             raise ValueError("loop interval must be positive and finite")
@@ -65,6 +73,7 @@ class RunnerApplication:
         self.sensor = sensor
         self.controller = controller
         self.presentation = presentation
+        self.keymap = default_keymap() if keymap is None else keymap
         self.environment = GameEnv() if environment is None else environment
         self.agent = DualStreamOnlineAgent() if agent is None else agent
         sensor_telemetry = getattr(sensor, "telemetry", None)

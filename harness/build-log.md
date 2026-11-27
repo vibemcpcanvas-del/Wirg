@@ -10,6 +10,7 @@ Source of truth for observed implementation progress and verification evidence. 
 | Phase 01 — Baseline Audit, Safe Mocking & Characterization Tests | Complete | phase-01-baseline-audit-mocking | 2026-11-27 | 2026-11-27 | 17 pytest tests passed; strict workspace checks passed with 0 errors/warnings; git diff --check exit 0; baseline SHA-256 unchanged | None |
 | Phase 02 — Modular Refactoring & Safety Hardening | `Complete` | phase-02-modular-refactoring | 2026-11-27 | 2026-11-27 | pytest 37 passed; strict JSON and strict workspace verification passed with 0 errors/warnings; git diff --check exit 0 | None |
 | Phase 03 — Two-Track Statistical Hardening | `Complete` | phase-03-two-track-statistical-hardening | 2026-11-27 | 2026-11-27 | pytest 55 passed; both CLI help commands exit 0; isolated non-live sim/fit/audit/replay smoke exit 0 with inspected JSON and disjoint sessions; final strict verifier and diff-check results recorded below | None |
+| Phase 04 — User Keymap and Delivery | `Complete` | phase-04-user-keymap-and-delivery | 2026-11-27 | 2026-11-27 | 82 pytest tests passed, CLI help exited 0, custom-keymap sim/fit/audit/replay smoke exited 0 with temporary directory removed, strict verifiers passed with 0 errors and warnings, git diff --check exited 0 | None |
 
 ## Activity Log
 
@@ -103,3 +104,25 @@ Source of truth for observed implementation progress and verification evidence. 
 - Ran python -B scripts/verify_workspace.py --strict --json -> exit 0, ok true, error_count 0, warning_count 0, findings empty.
 - Ran python -B scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
 - Ran git diff --check -> exit 0. Git emitted only LF-to-CRLF working-copy notices for modified tracked text files.
+
+### 2026-11-27 — Phase 04: User Keymap and Delivery
+- Added focused keymap, adapter, application, CLI, and replay tests before implementation. The first focused run exited 1 during collection because KeymapConfig did not yet exist. After configuration landed, the next focused run reported 6 expected adapter/CLI failures and 16 passing config tests.
+- Implemented immutable keymap validation and JSON loading, configurable Win32/Pynput controller and sensor behavior, custom tracked-key features, CLI options, and sampled-action integrity reporting. The focused suite then passed 24 tests.
+- The first full-suite run reported 77 passed and 2 compatibility failures. Restored the Pynput adapter fallback spelling and the exact legacy entrypoint export set. A subsequent full-suite run passed 79 tests.
+- Added the malformed-keymap CLI and complete live-gate checks. The Phase 04 focused suite passed 26 tests.
+- Ran `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 81 passed (pytest 9.2.0, Python 3.13.15).
+- Ran `python -B -m adaptive_runner --help` -> exit 0 and displayed both `--keymap` and `--print-default-keymap`.
+- Ran the custom-keymap CLI smoke in Python `TemporaryDirectory`: default template export passed, then sim (seed 13, 96 actions), fit (96 training samples), sim (seed 14, 96 actions), audit (96 held-out samples), and replay (96 source and sampled actions) all exited 0. Both input and sampled-action integrity fields were present. The temporary directory was removed. No live mode, OS hooks, Win32 injection, or GUI loop ran.
+- Ran `python -B scripts/verify_workspace.py --strict --json` -> exit 0 (`ok: true`, 0 errors, 0 warnings, empty findings).
+- Ran `python -B scripts/verify_workspace.py --strict` -> exit 0 (`PASS`, errors=0, warnings=0).
+- Ran `git diff --check` -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for modified tracked text files.
+- Added a mocked live-composition regression proving one loaded keymap reaches both ctypes API wrappers, both adapters, and RunnerApplication without starting a live runtime. The focused Phase 04 suite passed 27 tests and the full suite then passed 82 tests.
+- Re-ran `python -B -m pytest tests/ -v -p no:cacheprovider` after adding that regression -> exit 0, 82 passed (pytest 9.2.0, Python 3.13.15).
+
+#### Keymap Encoding and Export Polish Re-verification
+
+- Added UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM, invalid-binary, and `--print-default-keymap --output` regression cases. The first focused run showed the expected 5 failures before the implementation change, then all 5 passed.
+- Ran `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 87 passed (pytest 9.2.0, Python 3.13.15).
+- Ran `python -B scripts/verify_workspace.py --strict --json` -> exit 0 (`ok: true`, 0 errors, 0 warnings, empty findings).
+- Ran `python -B scripts/verify_workspace.py --strict` -> exit 0 (`PASS`, errors=0, warnings=0).
+- Ran `git diff --check` -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for modified tracked text files.

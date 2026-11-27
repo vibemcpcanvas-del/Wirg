@@ -23,6 +23,7 @@ from .adapters import (
     Win32SensorAdapter,
 )
 from .behavior_model import BehaviorModel, evaluate_held_out
+from .config import KeymapConfig, default_keymap, load_keymap
 from .integrity_critic import IntegrityCritic, score_integrity_windows
 
 
@@ -32,6 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Offline statistical input research and behavioral-integrity runner.",
     )
     parser.add_argument("--mode", choices=("sim", "fit", "audit", "replay", "live"), default="sim")
+    parser.add_argument("--keymap", type=Path, help="JSON keymap configuration")
+    parser.add_argument(
+        "--print-default-keymap",
+        action="store_true",
+        help="Print a customizable JSON keymap template and exit",
+    )
     parser.add_argument("--trace", action="append", type=Path, help="JSONL trace path. Repeat for multiple traces.")
     parser.add_argument("--output", type=Path, help="Output JSONL, model JSON, or report JSON path.")
     parser.add_argument("--model", type=Path, help="Fitted empirical behavior model JSON")
@@ -51,6 +58,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.print_default_keymap:
+            encoded_keymap = json.dumps(default_keymap().to_mapping(), indent=2, sort_keys=True)
+            if args.output is None:
+                print(encoded_keymap)
+            else:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(encoded_keymap + "\n", encoding="utf-8")
+                print(json.dumps({"keymap": str(args.output)}, sort_keys=True))
+            return 0
+        keymap = load_keymap(args.keymap) if args.keymap else default_keymap()
         if args.mode == "sim":
             return _run_sim(args)
         if args.mode == "fit":
@@ -59,8 +76,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_audit(args, parser)
         if args.mode == "replay":
             return _run_replay(args, parser)
-        return _run_live(args, parser)
-    except (OSError, ValueError, RuntimeError) as exc:
+        return _run_live(args, parser, keymap)
+    except (OSError, TypeError, ValueError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
 
 
@@ -190,12 +207,18 @@ def _run_replay(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     actions = [row for row in rows if row.get("event", "action") == "action"]
     replayed = [model.sample_action(str(row.get("action_id", "WAIT"))) for row in actions]
     integrity = IntegrityCritic().analyze(_trace_telemetry(rows))
+    sampled_rows = [
+        {**row, "action_id": sampled_action}
+        for row, sampled_action in zip(actions, replayed)
+    ]
+    sampled_action_integrity = IntegrityCritic().analyze(_trace_telemetry(sampled_rows))
     checkpoint_swaps = _validate_shadow_candidates(args.checkpoint_candidate)
     report = {
         "mode": "replay",
         "source_actions": len(actions),
         "sampled_actions": len(replayed),
         "integrity": integrity,
+        "sampled_action_integrity": sampled_action_integrity,
         "circuit_breaker_tripped": bool(integrity["trip"]),
         "shadow_checkpoint_swaps": checkpoint_swaps,
     }
@@ -203,7 +226,7 @@ def _run_replay(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     return 0
 
 
-def _run_live(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+def _run_live(args: argparse.Namespace, parser: argparse.ArgumentParser, keymap: KeymapConfig) -> int:
     if not args.confirm_live:
         parser.error("--mode live requires --confirm-live")
     if not args.authorized_window:
@@ -219,9 +242,9 @@ def _run_live(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     model = BehaviorModel.load(args.model, seed=args.seed)
     attribution = EventAttribution()
-    sensor = Win32SensorAdapter(CtypesWin32SensorAPI(), attribution=attribution)
+    sensor = Win32SensorAdapter(CtypesWin32SensorAPI(keymap), attribution=attribution, keymap=keymap)
     controller = Win32ControllerAdapter(
-        CtypesWin32InputAPI(), args.authorized_window, attribution=attribution
+        CtypesWin32InputAPI(keymap), args.authorized_window, attribution=attribution, keymap=keymap
     )
     clock = time.time if args.state_source else time.monotonic
     feeder = ExternalStateFeeder(JsonlStateSource(args.state_source), clock=clock) if args.state_source else None
@@ -233,6 +256,7 @@ def _run_live(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         agent=DualStreamOnlineAgent(),
         behavior_model=model,
         clock=clock,
+        keymap=keymap,
     )
     application.run()
     return 0
