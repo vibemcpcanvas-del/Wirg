@@ -5,6 +5,7 @@ import math
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -151,6 +152,94 @@ def test_win32_controller_sends_tagged_key_hold_and_relative_pointer():
     assert delays == [0.1]
 
 
+def test_application_reuses_controller_attribution_for_win32_sensor():
+    from adaptive_runner.adapters import Win32SensorAdapter
+
+    class Api:
+        def foreground_title(self): return "Authorized"
+        def key(self, *_args): pass
+        def move(self, *_args): pass
+
+    class SensorApi:
+        def run(self, _keyboard, _mouse, ready): ready.set()
+        def stop(self): pass
+        def read_context(self): return {"focus_valid": True, "screen_bounds_valid": True}
+
+    attribution = EventAttribution()
+    controller = Win32ControllerAdapter(Api(), "Authorized", attribution=attribution)
+    sensor = Win32SensorAdapter(SensorApi())
+    application = RunnerApplication(
+        sensor=sensor, controller=controller, presentation=SimpleNamespace(post=lambda *_: None),
+        agent=DualStreamOnlineAgent(checkpoint_path=None, load_checkpoint=False),
+    )
+
+    assert application.attribution is attribution
+    assert sensor.attribution is attribution
+
+
+def test_focus_mismatch_waits_without_breaker_and_recovers_on_next_step():
+    class Api:
+        def __init__(self): self.title, self.actions = "Other", []
+        def foreground_title(self): return self.title
+        def key(self, *args): self.actions.append(args)
+        def move(self, *args): self.actions.append(args)
+
+    class Sensor:
+        def __init__(self): self.attribution = EventAttribution(); self.telemetry = InputTelemetryBuffer()
+        def sample(self): return (0.0,) * 17
+        def context(self): return {"focus_valid": True, "screen_bounds_valid": True}
+        def stop(self): pass
+
+    api = Api()
+    clock = Clock()
+    controller = Win32ControllerAdapter(api, "Authorized", attribution=EventAttribution())
+    sensor = Sensor()
+    class Feeder:
+        def read(self): return StateObservation((0.0,) * 14, clock(), ObservationStatus.VALID)
+
+    application = RunnerApplication(
+        sensor=sensor, controller=controller, presentation=SimpleNamespace(post=lambda *_: None),
+        state_feeder=Feeder(), agent=DualStreamOnlineAgent(checkpoint_path=None, load_checkpoint=False), clock=clock,
+    )
+    application.arm()
+
+    assert application.step() is True
+    assert not application.breaker.tripped
+    assert api.actions == []
+    api.title = "Authorized"
+    assert application.step() is True
+    assert not application.breaker.tripped
+    assert not application.diagnostic.startswith("waiting for authorized target focus")
+
+
+def test_ctypes_key_payload_has_scan_codes_and_extended_flags_without_map_virtual_key(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+    from adaptive_runner.adapters import CtypesWin32InputAPI
+
+    class Function:
+        def __init__(self, callback): self.callback = callback; self.argtypes = None; self.restype = None
+        def __call__(self, *args): return self.callback(*args)
+
+    sent = []
+    user32 = SimpleNamespace(
+        GetForegroundWindow=Function(lambda: 1),
+        GetWindowTextW=Function(lambda _h, buffer, _n: setattr(buffer, "value", "Authorized") or 9),
+        SendInput=Function(lambda _count, pointer, _size: sent.append(pointer._obj) or 1),
+    )
+    kernel32 = SimpleNamespace()
+    monkeypatch.setattr("adaptive_runner.adapters.platform.system", lambda: "Windows")
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=user32, kernel32=kernel32), raising=False)
+
+    api = CtypesWin32InputAPI()
+    api.key("LEFT", True, 1)
+    api.key("LEFT", False, 1)
+    assert sent[0].ki.wScan > 0 and sent[1].ki.wScan == sent[0].ki.wScan
+    assert sent[0].ki.dwFlags & 0x0001
+    assert sent[1].ki.dwFlags & 0x0001 and sent[1].ki.dwFlags & 0x0002
+
+
 def test_win32_sensor_isolates_caps_repeats_and_attributes_only_runner_events():
     class Api:
         def run(self, keyboard_callback, mouse_callback, ready):
@@ -197,6 +286,36 @@ def test_win32_sensor_isolates_caps_repeats_and_attributes_only_runner_events():
     assert sensor.callback_errors == 2
     assert len(sensor.sample()) == 17
     sensor.stop()
+
+
+def test_win32_sensor_records_scan_code_and_extended_hook_metadata():
+    class Api:
+        def run(self, keyboard_callback, _mouse_callback, ready):
+            self.keyboard = keyboard_callback
+            ready.set()
+        def stop(self): pass
+        def read_context(self):
+            return {"caps_lock": False, "ime": False, "focus_valid": True, "screen_bounds_valid": True}
+
+    sensor = Win32SensorAdapter(Api(), monotonic=lambda: 1.0)
+    sensor.start(SimpleNamespace(on_human_input=lambda: None, on_arm_toggle=lambda: None, on_shutdown=lambda: None), None)
+    sensor._api.keyboard(0x25, True, 0, 0x4B, 0x01)
+    row = sensor.telemetry.events()[-1].values
+    assert row["scan_code"] == 0x4B and row["extended"] is True
+    sensor.stop()
+
+
+def test_win32_hook_setup_failure_is_reported_distinctly():
+    from adaptive_runner.adapters import Win32HookError
+
+    class Api:
+        def run(self, *_args): raise OSError("access denied")
+        def stop(self): pass
+        def read_context(self): return {"focus_valid": True, "screen_bounds_valid": True}
+
+    sensor = Win32SensorAdapter(Api())
+    with pytest.raises(Win32HookError, match="could not be installed"):
+        sensor.start(SimpleNamespace(on_human_input=lambda: None, on_arm_toggle=lambda: None, on_shutdown=lambda: None), None)
 
 
 def test_pynput_mouse_listener_isolates_callback_exceptions():

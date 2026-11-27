@@ -22,6 +22,7 @@ from .config import (
     default_keymap,
     key_to_pynput_name,
     key_to_vk,
+    normalize_key_name,
     normalize_virtual_key,
 )
 from .environment import GameEnv, ObservationStatus, StateObservation, validate_state_values
@@ -99,6 +100,7 @@ class KinematicAction:
     dwell_duration: float
     inter_action_delay: float
     pointer_delta: tuple[int, int] = (0, 0)
+    key: str | None = None
 
     def __post_init__(self) -> None:
         if not self.action_id:
@@ -111,6 +113,8 @@ class KinematicAction:
             raise ValueError("inter-action delay must be finite and between 0 and 30 seconds")
         if len(self.pointer_delta) != 2 or any(isinstance(value, bool) or not isinstance(value, int) for value in self.pointer_delta):
             raise ValueError("pointer delta must contain two integers")
+        if self.key is not None:
+            object.__setattr__(self, "key", normalize_key_name(self.key))
 
 
 class EventAttribution:
@@ -162,6 +166,49 @@ class EventAttribution:
                 self._retired_set.discard(self._retired[0])
             self._retired.append(marker)
             self._retired_set.add(marker)
+
+
+class FocusMismatchError(PermissionError):
+    """The configured target is not the current foreground window."""
+
+
+class Win32InputError(RuntimeError):
+    """Windows rejected a synthesized input event."""
+
+
+class Win32HookError(RuntimeError):
+    """Low-level Windows hook setup or teardown failed."""
+
+
+_EXTENDED_KEY_NAMES = frozenset({
+    "LEFT", "RIGHT", "UP", "DOWN", "HOME", "END",
+    "PAGE_UP", "PAGE_DOWN", "INSERT", "DELETE",
+})
+_FALLBACK_SCAN_CODES = {
+    "ESC": 0x01, "BACKSPACE": 0x0E, "TAB": 0x0F, "ENTER": 0x1C,
+    "CTRL": 0x1D, "SHIFT": 0x2A, "ALT": 0x38, "SPACE": 0x39,
+    "CAPS_LOCK": 0x3A, "PAUSE": 0x45,
+    "UP": 0x48, "PAGE_UP": 0x49, "LEFT": 0x4B, "RIGHT": 0x4D,
+    "HOME": 0x47, "END": 0x4F, "PAGE_DOWN": 0x51,
+    "INSERT": 0x52, "DELETE": 0x53, "DOWN": 0x50,
+}
+_FALLBACK_SCAN_CODES.update({
+    key: value for key, value in zip(
+        tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        (0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+         0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C),
+    )
+})
+_FALLBACK_SCAN_CODES.update({str(value): scan for value, scan in enumerate((0x0B, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A))})
+_FALLBACK_SCAN_CODES.update({f"F{index}": scan for index, scan in enumerate((0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58), start=1)})
+
+
+def _fallback_scan_code(key: str) -> int:
+    lookup_key = key.upper() if len(key) == 1 and key.isalpha() else key
+    try:
+        return _FALLBACK_SCAN_CODES[lookup_key]
+    except KeyError as exc:
+        raise Win32InputError(f"no scan code is available for key {key!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -473,6 +520,8 @@ class Win32ControllerAdapter:
         self._attribution = EventAttribution() if attribution is None else attribution
         self._sleeper = sleeper
         self.keymap = default_keymap() if keymap is None else keymap
+        if hasattr(self._api, "keymap"):
+            self._api.keymap = self.keymap
 
     @property
     def attribution(self) -> EventAttribution:
@@ -489,22 +538,20 @@ class Win32ControllerAdapter:
         authorization.assert_current()
         if isinstance(action, str):
             action = _kinematic_action(action)
+        actual_title = self._api.foreground_title()
+        if actual_title != self._authorized_window:
+            raise FocusMismatchError(
+                f"authorized target focus is unavailable: expected {self._authorized_window!r}, "
+                f"actual foreground title is {actual_title!r}"
+            )
         marker = self._attribution.issue() if attribution_marker is None else attribution_marker
-        if self._api.foreground_title() != self._authorized_window:
-            raise PermissionError("the authorized local test window is not foreground")
         authorization.assert_current()
         if action.kind == "wait":
             return
         if action.kind == "pointer":
             self._api.move(action.pointer_delta[0], action.pointer_delta[1], marker)
             return
-        if action.action_id == "NOISE":
-            key_name = random.choice(self.keymap.noise_keys)
-        else:
-            try:
-                key_name = self.keymap.action_keys[action.action_id]
-            except KeyError as exc:
-                raise ValueError(f"unknown keyboard action: {action.action_id}") from exc
+        key_name = _resolve_action_key(action, self.keymap)
         self._api.key(key_name, True, marker)
         try:
             self._sleeper(action.dwell_duration)
@@ -517,6 +564,21 @@ def _kinematic_action(action_name: str) -> KinematicAction:
         raise ValueError(f"unknown action: {action_name}")
     kind = "wait" if action_name == "WAIT" else "key"
     return KinematicAction(action_name, kind, 0.08, 0.35)
+
+
+def _resolve_action_key(action: KinematicAction, keymap: KeymapConfig) -> str:
+    if action.action_id == "NOISE":
+        selected = random.choice(keymap.noise_keys) if action.key is None else action.key
+        if selected not in keymap.noise_keys:
+            raise ValueError("selected key is not available for the noise action")
+        return selected
+    try:
+        expected = keymap.action_keys[action.action_id]
+    except KeyError as exc:
+        raise ValueError(f"unknown keyboard action: {action.action_id}") from exc
+    if action.key is not None and action.key != expected:
+        raise ValueError("selected key does not match the action keymap binding")
+    return expected
 
 
 class CtypesWin32InputAPI:
@@ -537,6 +599,10 @@ class CtypesWin32InputAPI:
         self._user32.GetForegroundWindow.restype = wintypes.HWND
         self._user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
         self._user32.GetWindowTextW.restype = ctypes.c_int
+        self._map_virtual_key = getattr(self._user32, "MapVirtualKeyW", None)
+        if self._map_virtual_key is not None:
+            self._map_virtual_key.argtypes = (wintypes.UINT, wintypes.UINT)
+            self._map_virtual_key.restype = wintypes.UINT
 
         class KEYBDINPUT(ctypes.Structure):
             _fields_ = [
@@ -573,11 +639,14 @@ class CtypesWin32InputAPI:
         return buffer.value
 
     def key(self, key: str, pressed: bool, marker: int) -> None:
+        key = normalize_key_name(key)
         virtual_key = key_to_vk(key)
+        scan_code = self._scan_code(key, virtual_key)
         event = self._input_type()
         event.type = 1
         event.ki.wVk = virtual_key
-        event.ki.dwFlags = 0 if pressed else 0x0002
+        event.ki.wScan = scan_code
+        event.ki.dwFlags = (0x0001 if key in _EXTENDED_KEY_NAMES else 0) | (0 if pressed else 0x0002)
         event.ki.dwExtraInfo = marker
         self._send(event)
 
@@ -590,10 +659,22 @@ class CtypesWin32InputAPI:
         event.mi.dwExtraInfo = marker
         self._send(event)
 
+    def _scan_code(self, key: str, virtual_key: int) -> int:
+        if self._map_virtual_key is not None:
+            try:
+                mapped = int(self._map_virtual_key(virtual_key, 0))
+            except (AttributeError, TypeError, ValueError):
+                mapped = 0
+            if mapped:
+                return mapped
+        return _fallback_scan_code(key)
+
     def _send(self, event: object) -> None:
         sent = self._user32.SendInput(1, self._ctypes.byref(event), self._ctypes.sizeof(self._input_type))
         if sent != 1:
-            raise OSError("SendInput did not accept the requested event")
+            last_error = self._ctypes.get_last_error() if hasattr(self._ctypes, "get_last_error") else 0
+            detail = f"SendInput rejected the requested event (last_error={last_error})"
+            raise Win32InputError(detail)
 
 
 class Win32SensorAPI(Protocol):
@@ -615,6 +696,8 @@ class Win32SensorAdapter:
     ) -> None:
         self._api = api
         self.keymap = default_keymap() if keymap is None else keymap
+        if hasattr(self._api, "keymap"):
+            self._api.keymap = self.keymap
         self.telemetry = InputTelemetryBuffer() if telemetry is None else telemetry
         self.attribution = EventAttribution(monotonic) if attribution is None else attribution
         self._monotonic = monotonic
@@ -627,23 +710,27 @@ class Win32SensorAdapter:
         self._right = False
         self._callbacks: SensorCallbacks | None = None
         self._ready = threading.Event()
+        self._thread_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self.callback_errors = 0
         self._hook_error: Exception | None = None
 
     def start(self, callbacks: SensorCallbacks, simulation: SimulationGate | None = None) -> None:
-        if self._thread is not None:
-            raise RuntimeError("Win32 sensor is already started")
+        with self._thread_lock:
+            if self._thread is not None:
+                raise RuntimeError("Win32 sensor is already started")
         self._callbacks = callbacks
-        self._thread = threading.Thread(target=self._run_hooks, name="win32-sensor-hooks", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run_hooks, name="win32-sensor-hooks", daemon=True)
+        with self._thread_lock:
+            self._thread = thread
+        thread.start()
         if not self._ready.wait(2.0):
             self.stop()
-            raise RuntimeError("Win32 low-level hooks did not start")
+            raise Win32HookError("Win32 low-level hooks did not start")
         if self._hook_error is not None:
             error = self._hook_error
             self.stop()
-            raise RuntimeError("Win32 low-level hooks could not be installed") from error
+            raise Win32HookError(f"Win32 low-level hooks could not be installed: {error}") from error
 
     def _run_hooks(self) -> None:
         try:
@@ -654,13 +741,16 @@ class Win32SensorAdapter:
             self._ready.set()
 
     def stop(self) -> None:
-        thread = self._thread
+        with self._thread_lock:
+            thread = self._thread
         if thread is None:
             return
         self._api.stop()
         if thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        self._thread = None
+        with self._thread_lock:
+            if self._thread is thread:
+                self._thread = None
 
     def sample(self) -> tuple[float, ...]:
         context = self._api.read_context()
@@ -692,7 +782,9 @@ class Win32SensorAdapter:
     def context(self) -> dict[str, object]:
         return self._api.read_context()
 
-    def _on_keyboard_event(self, key: int, pressed: bool, marker: int = 0) -> None:
+    def _on_keyboard_event(
+        self, key: int, pressed: bool, marker: int = 0, scan_code: int = 0, flags: int = 0,
+    ) -> None:
         now = self._monotonic()
         runner_event = self.attribution.is_runner_event(marker)
         with self._lock:
@@ -703,7 +795,10 @@ class Win32SensorAdapter:
                 self._pressed.discard(key)
         normalized_key = normalize_virtual_key(key)
         key_name = self.keymap.name_for_vk(normalized_key) or f"vk_{key:02x}"
-        self.telemetry.record("key_down" if pressed else "key_up", now, key=key_name, marker=marker, runner_generated=runner_event)
+        self.telemetry.record(
+            "key_down" if pressed else "key_up", now, key=key_name, marker=marker,
+            runner_generated=runner_event, scan_code=int(scan_code), extended=bool(flags & 0x01),
+        )
         if not pressed or was_down or runner_event:
             return
         if normalized_key == self.keymap.arm_toggle_vk:
@@ -817,9 +912,9 @@ class CtypesWin32SensorAPI:
             if code >= 0:
                 item = ctypes.cast(pointer, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if message in (0x0100, 0x0104):
-                    keyboard_callback(int(item.vkCode), True, int(item.dwExtraInfo))
+                    keyboard_callback(int(item.vkCode), True, int(item.dwExtraInfo), int(item.scanCode), int(item.flags))
                 elif message in (0x0101, 0x0105):
-                    keyboard_callback(int(item.vkCode), False, int(item.dwExtraInfo))
+                    keyboard_callback(int(item.vkCode), False, int(item.dwExtraInfo), int(item.scanCode), int(item.flags))
             return self._user32.CallNextHookEx(None, code, message, pointer)
 
         def mouse_proc(code: int, message: int, pointer: int) -> int:
@@ -848,7 +943,7 @@ class CtypesWin32SensorAPI:
                 self._user32.UnhookWindowsHookEx(keyboard_hook)
             if mouse_hook:
                 self._user32.UnhookWindowsHookEx(mouse_hook)
-            raise OSError("could not install Win32 low-level input hooks")
+            raise Win32HookError("could not install Win32 low-level input hooks")
         ready.set()
         try:
             while not self._stop_requested and self._user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
@@ -1145,13 +1240,12 @@ class PynputControllerAdapter:
             raise ValueError(f"unknown action: {action_name}")
         if action_name == "WAIT" or (isinstance(action, KinematicAction) and action.kind == "wait"):
             return
-        if action_name == "NOISE":
+        if isinstance(action, KinematicAction):
+            key_name = _resolve_action_key(action, self.keymap)
+        elif action_name == "NOISE":
             key_name = random.choice(self.keymap.noise_keys)
         else:
-            try:
-                key_name = self.keymap.action_keys[action_name]
-            except KeyError as exc:
-                raise ValueError(f"unknown action: {action_name}") from exc
+            key_name = self.keymap.action_keys[action_name]
         key = self._translate_key(key_name)
         dwell = action.dwell_duration if isinstance(action, KinematicAction) else 0.08
         if hasattr(self._controller, "press") and hasattr(self._controller, "release"):

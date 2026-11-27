@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 
 from .adapters import (
@@ -18,7 +18,9 @@ from .adapters import (
     SimulationGate,
     StateFeeder,
     TelemetryContextStateFeeder,
+    FocusMismatchError,
     Win32ControllerAdapter,
+    Win32SensorAdapter,
 )
 from .authority import AuthorityState, ControlAuthority
 from .config import (
@@ -45,6 +47,13 @@ class _Transition:
     time_series: object
     action_index: int
     authority_generation: int
+
+
+@dataclass(frozen=True)
+class _InputPolicy:
+    action_indices: tuple[int, ...]
+    action_keys: dict[str, tuple[str, ...]]
+    refresh_intervals: dict[str, float]
 
 
 class RunnerApplication:
@@ -89,7 +98,17 @@ class RunnerApplication:
         self.authority = ControlAuthority(clock)
         self.simulation = SimulationGate()
         self.attribution = controller.attribution if isinstance(controller, Win32ControllerAdapter) else EventAttribution(clock)
+        if isinstance(sensor, Win32SensorAdapter) and isinstance(controller, Win32ControllerAdapter):
+            sensor.attribution = self.attribution
         self._clock = clock
+        self._input_rules_started_at = float(clock())
+        self._last_key_dispatch: dict[str, float] = {}
+        refresh_intervals = [
+            rule.refresh_interval_seconds
+            for rule in self.keymap.input_rules
+            if rule.refresh_interval_seconds is not None
+        ]
+        self._maximum_input_rule_duration = min(refresh_intervals) if refresh_intervals else None
         self._sleeper = sleeper
         self._loop_interval = loop_interval
         self._observation_max_age = observation_max_age
@@ -111,6 +130,10 @@ class RunnerApplication:
     @property
     def failure(self) -> BaseException | None:
         return self._worker_error
+
+    @property
+    def diagnostic(self) -> str:
+        return self._diagnostic
 
     def arm(self) -> None:
         self.authority.arm()
@@ -210,11 +233,28 @@ class RunnerApplication:
                 self._last_transition = None
 
                 if self.environment.action_ready(now):
-                    action_index = self.agent.choose_action(state, time_series, authorization)
-                    if not 0 <= action_index < len(ACTIONS):
+                    policy = self._input_policy(state, now)
+                    if policy is None:
+                        action_index = self.agent.choose_action(state, time_series, authorization)
+                        selected_key = None
+                        duration_limit = self._maximum_input_rule_duration
+                    else:
+                        action_index = self.agent.choose_action(
+                            state, time_series, authorization,
+                            allowed_action_indices=policy.action_indices,
+                        )
+                        if isinstance(action_index, bool) or not isinstance(action_index, int):
+                            raise ValueError("agent selected an invalid action index")
+                        if action_index not in policy.action_indices:
+                            raise ValueError("agent selected an action rejected by applicable input rules")
+                        action_name = ACTIONS[action_index]
+                        candidate_keys = policy.action_keys[action_name]
+                        selected_key = candidate_keys[0] if candidate_keys else None
+                        duration_limit = self._rule_duration_limit(now, selected_key, policy.refresh_intervals)
+                    if isinstance(action_index, bool) or not isinstance(action_index, int) or not 0 <= action_index < len(ACTIONS):
                         raise ValueError("agent selected an action outside the configured action set")
                     action_name = ACTIONS[action_index]
-                    action = self._make_action(action_name)
+                    action = self._make_action(action_name, selected_key, duration_limit)
                     marker = self.attribution.issue()
                     authorization.assert_current()
                     if isinstance(self.controller, Win32ControllerAdapter):
@@ -227,6 +267,8 @@ class RunnerApplication:
                         self._last_transition = None
                         self._post_status()
                         return True
+                    if selected_key is not None:
+                        self._last_key_dispatch[selected_key] = now
                     self.environment.record_action(action_name, now, action.inter_action_delay)
                     if isinstance(self.state_feeder, TelemetryContextStateFeeder):
                         self.state_feeder.record_action(action, now)
@@ -235,8 +277,15 @@ class RunnerApplication:
                     )
                     self._evaluate_integrity()
                 self._sync_context_margin()
+                if self._diagnostic.startswith("waiting for authorized target focus"):
+                    self._diagnostic = "armed by operator"
                 self._post_status()
                 return True
+        except FocusMismatchError as exc:
+            self._last_transition = None
+            self._diagnostic = f"waiting for authorized target focus: {exc}"
+            self._post_status()
+            return True
         except Exception as exc:
             self._last_transition = None
             if self.authority.state is AuthorityState.ARMED:
@@ -316,30 +365,108 @@ class RunnerApplication:
         sensor_telemetry = getattr(self.sensor, "telemetry", None)
         if sensor_telemetry is not self.telemetry:
             self.telemetry.record("sample", now, observation=[float(value) for value in observation])
-        if isinstance(self.state_feeder, TelemetryContextStateFeeder):
-            if self.state_feeder.telemetry is not self.telemetry:
-                self.state_feeder.record_sample(now, observation)
-            context_reader = getattr(self.sensor, "context", None)
-            if callable(context_reader):
-                context = context_reader()
-                self.state_feeder.update_context(
+        context_reader = getattr(self.sensor, "context", None)
+        if callable(context_reader):
+            context = context_reader()
+            updater = getattr(self.state_feeder, "update_context", None)
+            if callable(updater):
+                updater(
                     focus_valid=bool(context.get("focus_valid")),
                     screen_bounds_valid=bool(context.get("screen_bounds_valid")),
                     caps_lock=bool(context.get("caps_lock")),
                     ime=bool(context.get("ime")),
                     breaker_margin=self.breaker.margin,
                 )
-                if isinstance(self.controller, Win32ControllerAdapter) and (
-                    not context.get("focus_valid") or not context.get("screen_bounds_valid")
-                ):
-                    raise PermissionError("foreground focus or screen bounds are invalid")
+            if isinstance(self.controller, Win32ControllerAdapter) and (
+                not context.get("focus_valid") or not context.get("screen_bounds_valid")
+            ):
+                raise FocusMismatchError("foreground focus or screen bounds are invalid")
+        if isinstance(self.state_feeder, TelemetryContextStateFeeder):
+            if self.state_feeder.telemetry is not self.telemetry:
+                self.state_feeder.record_sample(now, observation)
         self._next_observation_at = now + self._observation_interval
 
-    def _make_action(self, action_name: str) -> KinematicAction:
+    def _input_policy(self, state: tuple[float, ...], now: float) -> _InputPolicy | None:
+        active_rules = tuple(rule for rule in self.keymap.input_rules if rule.applies(state))
+        if not active_rules:
+            return None
+
+        allowed_keys = set(active_rules[0].keys)
+        for rule in active_rules[1:]:
+            allowed_keys.intersection_update(rule.keys)
+        if not allowed_keys:
+            raise ValueError("conflict between applicable input rules leaves no allowed keys")
+
+        minimum_intervals: dict[str, float] = {}
+        refresh_intervals: dict[str, float] = {}
+        for rule in active_rules:
+            for key in rule.keys:
+                minimum_intervals[key] = max(
+                    minimum_intervals.get(key, 0.0), rule.minimum_interval_seconds,
+                )
+                if rule.refresh_interval_seconds is not None:
+                    refresh_intervals[key] = min(
+                        refresh_intervals.get(key, rule.refresh_interval_seconds),
+                        rule.refresh_interval_seconds,
+                    )
+        if any(minimum_intervals[key] > interval for key, interval in refresh_intervals.items()):
+            raise ValueError("conflict between applicable input timing rules")
+
+        due_keys = {
+            key for key, interval in refresh_intervals.items()
+            if now - self._last_key_dispatch.get(key, self._input_rules_started_at) >= interval
+        }
+        if due_keys - allowed_keys:
+            raise ValueError("conflict between a required key refresh and applicable key restrictions")
+        selected_keys = due_keys if due_keys else allowed_keys
+        action_keys: dict[str, tuple[str, ...]] = {}
+        for action_name in ACTIONS:
+            if action_name == "WAIT":
+                if not due_keys:
+                    action_keys[action_name] = ()
+                continue
+            possible = self.keymap.noise_keys if action_name == "NOISE" else (self.keymap.action_keys[action_name],)
+            eligible = tuple(
+                key for key in possible
+                if key in selected_keys
+                and (
+                    key not in self._last_key_dispatch
+                    or now - self._last_key_dispatch[key] >= minimum_intervals.get(key, 0.0)
+                )
+            )
+            if eligible:
+                action_keys[action_name] = eligible
+        action_indices = tuple(ACTIONS.index(name) for name in action_keys)
+        if not action_indices:
+            raise ValueError("conflict between applicable input rules leaves no eligible action")
+        return _InputPolicy(action_indices, action_keys, refresh_intervals)
+
+    def _rule_duration_limit(
+        self, now: float, selected_key: str | None, refresh_intervals: dict[str, float],
+    ) -> float | None:
+        limits = []
+        if self._maximum_input_rule_duration is not None:
+            limits.append(self._maximum_input_rule_duration)
+        for key, interval in refresh_intervals.items():
+            last_action = now if key == selected_key else self._last_key_dispatch.get(
+                key, self._input_rules_started_at,
+            )
+            limits.append(max(0.0, last_action + interval - now))
+        return min(limits) if limits else None
+
+    def _make_action(
+        self, action_name: str, key_name: str | None = None, maximum_duration: float | None = None,
+    ) -> KinematicAction:
         kind = "wait" if action_name == "WAIT" else "key"
         if self.behavior_model is not None:
-            return self.behavior_model.sample_kinematic_action(action_name, kind)
-        return KinematicAction(action_name, kind, 0.08, 0.35)
+            action = self.behavior_model.sample_kinematic_action(action_name, kind)
+        else:
+            action = KinematicAction(action_name, kind, 0.08, 0.35)
+        if maximum_duration is not None:
+            dwell = min(action.dwell_duration, maximum_duration)
+            delay = min(action.inter_action_delay, max(0.0, maximum_duration - dwell))
+            action = replace(action, dwell_duration=dwell, inter_action_delay=delay)
+        return replace(action, key=key_name)
 
     def _evaluate_integrity(self) -> None:
         summary = self.telemetry.summary()

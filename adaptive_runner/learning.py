@@ -126,7 +126,12 @@ class DualStreamFusionNet(nn.Module):
 class DualStreamOnlineAgent:
     """Single-transition TD(0) learner with explicit checkpoint validation."""
 
-    def __init__(self, checkpoint_path: Path | str = CHECKPOINT_PATH) -> None:
+    def __init__(
+        self,
+        checkpoint_path: Path | str | None = CHECKPOINT_PATH,
+        *,
+        load_checkpoint: bool = True,
+    ) -> None:
         self.state_dim = STATE_DIM
         self.action_dim = len(ACTIONS)
         self.time_series_dim = TIME_SERIES_DIM
@@ -143,10 +148,11 @@ class DualStreamOnlineAgent:
         self.update_steps = 0
         self.time_series_buffer: deque[list[float]] = deque(maxlen=TIME_STEPS)
         self.time_series_buffer.extend([[0.0] * TIME_SERIES_DIM for _ in range(TIME_STEPS)])
-        self.checkpoint_path = Path(checkpoint_path)
+        self.checkpoint_path = None if checkpoint_path is None else Path(checkpoint_path)
         self._checkpoint_lock = threading.Lock()
         self._state_lock = threading.RLock()
-        self.load_model()
+        if load_checkpoint:
+            self.load_model()
         self._last_valid_checkpoint = self._capture_checkpoint()
 
     def append_observation(self, values: Sequence[object]) -> None:
@@ -166,6 +172,7 @@ class DualStreamOnlineAgent:
         state_vec: object,
         time_series_tensor: object,
         authorization: ArmedStep,
+        allowed_action_indices: Sequence[int] | None = None,
     ) -> int:
         if not isinstance(authorization, ArmedStep):
             raise PermissionError("action selection requires Armed authority")
@@ -173,11 +180,17 @@ class DualStreamOnlineAgent:
         state, sequence = _validate_input_shapes(state_vec, time_series_tensor)
         if state.ndim == 2 and state.shape[0] != 1:
             raise ValueError("action selection accepts exactly one state")
+        candidates = tuple(range(self.action_dim)) if allowed_action_indices is None else tuple(allowed_action_indices)
+        if not candidates or any(
+            isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < self.action_dim
+            for index in candidates
+        ) or len(set(candidates)) != len(candidates):
+            raise ValueError("allowed action indices must be non-empty, unique, and in range")
         if random.random() < self.epsilon:
-            return random.randrange(self.action_dim)
+            return random.choice(candidates)
         with torch.no_grad():
             values = self.q_net(state, sequence).squeeze(0)
-            return int(torch.argmax(values).item())
+            return max(candidates, key=lambda index: float(values[index].item()))
 
     def online_learn(
         self,
@@ -249,6 +262,8 @@ class DualStreamOnlineAgent:
             self._last_valid_checkpoint = self._capture_checkpoint()
 
     def save_model(self) -> None:
+        if self.checkpoint_path is None:
+            raise RuntimeError("checkpoint persistence is disabled for this agent")
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = self.checkpoint_path.with_name(
             f".{self.checkpoint_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -279,6 +294,8 @@ class DualStreamOnlineAgent:
                 raise
 
     def load_model(self) -> bool:
+        if self.checkpoint_path is None:
+            return False
         try:
             payload = torch.load(
                 self.checkpoint_path,

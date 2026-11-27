@@ -23,3 +23,6 @@ Living execution plan (ExecPlan) for phased, human-gated development of the `7�
 6. **Phase 05 — Verification Simulator Delivery**
    - Objective: Deliver a standalone deterministic I/O simulator and IPC layer, an end-user adaptive keymap and verification studio, sandbox CLI integration, and user documentation.
    - Status: Complete on phase-05-verification-simulator-delivery. Parts 1A/1B, 2A, and 2B are verified. Delivery contract and evidence: harness/build/phase-05-verification-simulator-delivery.md and harness/build-log.md.
+7. **Phase 06 — User-Defined Input Rules & Safe Humanistic Selection**
+   - Objective: Add validated key-selection and per-key timing rules to the existing authorized decision and dispatch path, with conditional applicability and behavior-model timing subordinate to refresh constraints.
+   - Status: Complete on `phase-06-custom-rules-policy`. Implementation contract and observed tests, CLI smoke, strict verifier, and diff-check evidence: `harness/build/phase-06-custom-rules-policy.md` and `harness/build-log.md`.

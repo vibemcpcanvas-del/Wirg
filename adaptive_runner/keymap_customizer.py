@@ -11,7 +11,8 @@ from pathlib import Path
 from io_simulator import Simulator
 
 from ._key_resolution import canonicalize_key, normalize_binding_key, validate_editable_keymap
-from .config import KeymapConfig, default_keymap, key_to_vk, load_keymap
+from ._input_rule_conflicts import conditions_overlap
+from .config import InputRule, KeymapConfig, default_keymap, key_to_vk, load_keymap
 from .simulator_bridge import AdaptiveRunnerBridge
 
 
@@ -79,6 +80,38 @@ class KeymapCustomizerSession:
             raise ValueError("tracked keys must be unique")
         tracked[index] = key
         return self._replace(tracked_keys=tracked)
+
+    def add_input_rule(self, value):
+        rule = self.validate_input_rule(value)
+        self._replace(input_rules=(*self._keymap.input_rules, rule))
+        return rule
+
+    def set_input_rules(self, rules):
+        candidate = self._replace(input_rules=tuple(rules))
+        self._keymap = candidate
+        return candidate
+
+    def validate_input_rule(self, value):
+        rule = value if isinstance(value, InputRule) else InputRule.from_mapping(value)
+        for existing in self._keymap.input_rules:
+            if set(existing.keys).isdisjoint(rule.keys) and conditions_overlap(existing, rule):
+                raise ValueError("input rules conflict because their active key sets do not overlap")
+        if rule in self._keymap.input_rules:
+            raise ValueError("input rule already exists")
+        values = self._keymap.to_mapping()
+        values["input_rules"] = [*self._keymap.input_rules, rule]
+        candidate = KeymapConfig.from_mapping(values)
+        validate_editable_keymap(candidate)
+        return rule
+
+    def remove_input_rule(self, index):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("input rule index must be an integer")
+        rules = list(self._keymap.input_rules)
+        if not 0 <= index < len(rules):
+            raise IndexError("input rule index is out of range")
+        rules.pop(index)
+        return self._replace(input_rules=rules)
 
     def reset_default(self):
         self._keymap = default_keymap()

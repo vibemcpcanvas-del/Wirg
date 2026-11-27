@@ -76,7 +76,7 @@ def test_apply_reset_load_save_and_test_keymap_stay_synchronized(tmp_path):
     assert _send(other, "key_tap", "d", 1.0).action_id == "BATTERY"
 
 
-def test_customizer_view_syncs_binding_updates_without_discarding_idle_edits(monkeypatch, tmp_path):
+def test_consumer_customizer_exposes_only_user_settings_and_persists_changes(monkeypatch, tmp_path):
     class FakeStringVar:
         def __init__(self, value=""):
             self.value = value
@@ -86,6 +86,8 @@ def test_customizer_view_syncs_binding_updates_without_discarding_idle_edits(mon
 
         def set(self, value):
             self.value = value
+        def trace_add(self, *_args):
+            pass
 
     class FakeWidget:
         instances = []
@@ -113,12 +115,18 @@ def test_customizer_view_syncs_binding_updates_without_discarding_idle_edits(mon
 
         def focus_set(self):
             self.focused = True
+        def delete(self, *_args):
+            pass
+        def insert(self, *_args):
+            pass
+        def curselection(self):
+            return ()
 
         def invoke(self):
             self.options["command"]()
 
     fake_tk = ModuleType("tkinter")
-    fake_tk.StringVar = FakeStringVar
+    fake_tk.StringVar = fake_tk.BooleanVar = FakeStringVar
     fake_tk.LabelFrame = fake_tk.Frame = fake_tk.Label = FakeWidget
     fake_tk.filedialog = ModuleType("tkinter.filedialog")
     paths = {"open": ""}
@@ -127,50 +135,30 @@ def test_customizer_view_syncs_binding_updates_without_discarding_idle_edits(mon
     fake_tk.ttk = ModuleType("tkinter.ttk")
     fake_tk.ttk.LabelFrame = fake_tk.ttk.Frame = fake_tk.ttk.Label = FakeWidget
     fake_tk.ttk.Combobox = fake_tk.ttk.Entry = fake_tk.ttk.Button = FakeWidget
+    fake_tk.ttk.Checkbutton = FakeWidget
+    fake_tk.Listbox = FakeWidget
     monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
 
     from adaptive_runner._sandbox_view import build_customizer_panel
 
     FakeWidget.instances.clear()
     studio = SandboxStudioController()
-    refresh = build_customizer_panel(object(), studio)
+    persisted = []
+    refresh = build_customizer_panel(object(), studio, on_change=lambda: persisted.append(studio.keymap))
     widgets = FakeWidget.instances
-    key_entry = next(widget for widget in widgets if widget.options.get("width") == 16)
-    key_value = key_entry.options["textvariable"]
     buttons = {widget.options.get("text"): widget for widget in widgets if "command" in widget.options}
-    capture = buttons["Capture Key"]
-
-    capture.invoke()
-    assert capture.focused
-    field = studio.rows[0]["field"]
-    _send(studio, "key_tap", "F2", 1.0)
-    refresh()
-    assert key_value.get() == next(row["key"] for row in studio.rows if row["field"] == field)
-
-    key_value.set("manual draft")
-    _send(studio, "key_tap", "z", 2.0)
-    refresh()
-    assert key_value.get() == "manual draft"
-
-    key_value.set("f3")
-    buttons["Apply"].invoke()
-    assert key_value.get() == "F3"
-    buttons["Reset Default"].invoke()
-    assert key_value.get() == next(row["key"] for row in studio.rows if row["field"] == field)
-
-    mapping = default_keymap().to_mapping()
-    selected_row = next(row for row in studio.rows if row["field"] == field)
-    if selected_row["kind"] == "action":
-        mapping["action_keys"][field] = "F12"
-    elif field == "arm_toggle":
-        mapping["arm_toggle_key"] = "F12"
-    else:
-        mapping["shutdown_key"] = "F12"
-    path = tmp_path / "loaded-keymap.json"
-    path.write_text(json.dumps(mapping), encoding="utf-8")
-    paths["open"] = str(path)
-    buttons["Load JSON..."].invoke()
-    assert key_value.get() == "F12"
+    selection = next(widget for widget in widgets if widget.options.get("values"))
+    selection.options["textvariable"].set("BATTERY")
+    value = next(widget.options["textvariable"] for widget in widgets if "textvariable" in widget.options and widget.options.get("width") == 12)
+    value.set("F2")
+    buttons["적용"].invoke()
+    assert studio.keymap.action_keys["BATTERY"] == "F2"
+    assert persisted == [studio.keymap]
+    labels = {widget.options.get("text", "") for widget in widgets}
+    rendered = " ".join(map(str, labels))
+    assert "유저 커스텀 설정" in rendered
+    assert not any(forbidden in rendered for forbidden in ("D-01", "Load Trace", "Reward", "Canonical key", "IPC disabled"))
+    assert callable(refresh) and selection
 
 
 def test_reset_events_clears_simulator_bridge_and_state_output(tmp_path):

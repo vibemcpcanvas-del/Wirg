@@ -26,7 +26,11 @@ from .adapters import (
 )
 from .behavior_model import BehaviorModel, evaluate_held_out
 from .config import KeymapConfig, default_keymap, load_keymap
-from .integrity_critic import IntegrityCritic, score_integrity_windows
+from .integrity_critic import (
+    IntegrityCritic,
+    evaluate_delete_pending_lifecycle,
+    score_integrity_windows,
+)
 
 
 def build_parser(*, include_sandbox: bool = True) -> argparse.ArgumentParser:
@@ -43,6 +47,7 @@ def build_parser(*, include_sandbox: bool = True) -> argparse.ArgumentParser:
         help="Print a customizable JSON keymap template and exit",
     )
     parser.add_argument("--trace", action="append", type=Path, help="JSONL trace path. Repeat for multiple traces.")
+    parser.add_argument("--lifecycle-trace", type=Path, help="Offline JSON or JSONL delete-pending lifecycle trace for audit")
     parser.add_argument("--output", type=Path, help="Output JSONL, model JSON, or report JSON path.")
     parser.add_argument("--model", type=Path, help="Fitted empirical behavior model JSON")
     parser.add_argument("--state-source", type=Path, help="Timestamped JSONL external state source")
@@ -84,6 +89,7 @@ def main(argv: Sequence[str] | None = None, *, include_sandbox: bool = True) -> 
                 keymap=keymap, title=args.title, host=args.host,
                 ipc_port=args.port if args.enable_ipc else None,
                 state_output=args.state_output,
+                workspace=Path.cwd(),
             )
             return 0
         if args.mode == "sim":
@@ -243,6 +249,12 @@ def _run_audit(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         "integrity": integrity,
         "distinguishability": distinguishability,
     }
+    if args.lifecycle_trace is not None:
+        if not args.lifecycle_trace.is_file():
+            raise FileNotFoundError(f"lifecycle trace does not exist: {args.lifecycle_trace}")
+        report["lifecycle"] = evaluate_delete_pending_lifecycle(
+            _read_lifecycle_trace(args.lifecycle_trace)
+        )
     _emit_report(report, args.output)
     return 0
 
@@ -353,6 +365,26 @@ def _read_jsonl(path: Path) -> list[dict[str, object]]:
                 raise ValueError(f"JSONL row {line_number} in {path} must be an object")
             rows.append(value)
     return rows
+
+
+def _read_lifecycle_trace(path: Path) -> list[dict[str, object]]:
+    text = path.read_text(encoding="utf-8")
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        value = []
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                value.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid lifecycle JSONL in {path} at line {line_number}") from exc
+    if isinstance(value, dict):
+        value = value.get("events", [value])
+    if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+        raise ValueError("lifecycle trace must contain event objects or an events array")
+    return value
 
 
 def _write_jsonl(path: Path, rows: Sequence[dict[str, object]]) -> None:

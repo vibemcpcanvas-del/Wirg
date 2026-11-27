@@ -121,6 +121,95 @@ class CircuitBreaker:
             self._reason = ""
 
 
+def evaluate_delete_pending_lifecycle(events: Sequence[dict[str, object]]) -> dict[str, object]:
+    """Correlate an offline file/image/process trace and fail closed on ambiguity."""
+    rows = [dict(row) for row in events]
+    names = [str(row.get("event", row.get("type", ""))).upper() for row in rows]
+    allowed = ("T0_FILE_OPEN", "T1_DELETE_MARKED", "T2_IMAGE_SECTION",
+               "T3_NAMESPACE_UNLINKED", "T4_ANOMALOUS_PROCESS")
+    if any(name not in allowed for name in names):
+        raise ValueError("lifecycle trace contains an unknown event")
+    positions = {name: [i for i, value in enumerate(names) if value == name] for name in allowed}
+    reasons: list[str] = []
+    for name, indexes in positions.items():
+        if len(indexes) > 1:
+            reasons.append(f"ambiguous duplicate event {name}")
+    first = {name: indexes[0] for name, indexes in positions.items() if indexes}
+    if not all(name in first for name in ("T0_FILE_OPEN", "T2_IMAGE_SECTION", "T4_ANOMALOUS_PROCESS")):
+        reasons.append("required open, image-section, or process event is missing")
+    if all(name in first for name in ("T0_FILE_OPEN", "T2_IMAGE_SECTION", "T4_ANOMALOUS_PROCESS")):
+        if not first["T0_FILE_OPEN"] < first["T2_IMAGE_SECTION"] < first["T4_ANOMALOUS_PROCESS"]:
+            reasons.append("open, image-section, and process events are out of order")
+    if "T3_NAMESPACE_UNLINKED" in first and "T2_IMAGE_SECTION" in first:
+        if not first["T2_IMAGE_SECTION"] < first["T3_NAMESPACE_UNLINKED"]:
+            reasons.append("namespace-unlink event precedes image-section creation")
+    if "T1_DELETE_MARKED" in first and "T0_FILE_OPEN" in first:
+        if first["T1_DELETE_MARKED"] < first["T0_FILE_OPEN"]:
+            reasons.append("delete-marked event precedes file open")
+    if "T3_NAMESPACE_UNLINKED" in first and "T4_ANOMALOUS_PROCESS" in first:
+        if not first["T3_NAMESPACE_UNLINKED"] < first["T4_ANOMALOUS_PROCESS"]:
+            reasons.append("process event precedes namespace unlink")
+
+    values: dict[str, list[str]] = {"FILE_OBJECT": [], "CONTROL_AREA": [], "ParentPID": []}
+    required = {"T0_FILE_OPEN": ("FILE_OBJECT",), "T1_DELETE_MARKED": ("FILE_OBJECT",),
+                "T2_IMAGE_SECTION": ("FILE_OBJECT", "CONTROL_AREA"),
+                "T3_NAMESPACE_UNLINKED": ("FILE_OBJECT",),
+                "T4_ANOMALOUS_PROCESS": ("CONTROL_AREA", "ParentPID")}
+    aliases = {"FILE_OBJECT": ("FILE_OBJECT",), "CONTROL_AREA": ("CONTROL_AREA",),
+               "ParentPID": ("ParentPID", "parent_pid")}
+    for name, row in zip(names, rows):
+        for field, field_aliases in aliases.items():
+            supplied = [row[alias] for alias in field_aliases
+                        if alias in row and row[alias] is not None and str(row[alias]).strip()]
+            if not supplied:
+                if field in required[name]:
+                    reasons.append(f"{name} is missing {field}")
+                continue
+            normalized = [str(value).strip() for value in supplied]
+            if len(set(normalized)) != 1:
+                reasons.append(f"{name} has contradictory {field} aliases")
+            values[field].extend(normalized)
+    for field, observed in values.items():
+        if not observed or len(set(observed)) != 1:
+            reasons.append(f"{field} linkage is missing or contradictory")
+    if "T3_NAMESPACE_UNLINKED" in first and "T4_ANOMALOUS_PROCESS" in first:
+        if first["T3_NAMESPACE_UNLINKED"] < first["T4_ANOMALOUS_PROCESS"]:
+            if "FileOpenNameAvailable" not in rows[first["T4_ANOMALOUS_PROCESS"]]:
+                reasons.append("process event is missing FileOpenNameAvailable")
+
+    image_index = first.get("T2_IMAGE_SECTION", -1)
+    delete_indexes = positions["T1_DELETE_MARKED"]
+    d01 = any(index < image_index for index in delete_indexes)
+    unlink_index = first.get("T3_NAMESPACE_UNLINKED", -1)
+    process_index = first.get("T4_ANOMALOUS_PROCESS", -1)
+    process = rows[process_index] if process_index >= 0 else {}
+    d02 = (unlink_index >= 0 and process_index > unlink_index
+           and process.get("FileOpenNameAvailable") is False)
+    path_failures = sorted({str(row.get(key)).upper() for row in rows
+                            for key in ("status", "path_status", "status_code")
+                            if str(row.get(key, "")).upper() in
+                            {"STATUS_DELETE_PENDING", "STATUS_OBJECT_NAME_NOT_FOUND"}})
+    linkage_complete = not reasons
+    violations = [code for code, active in (("D-01", d01), ("D-02", d02)) if active]
+    fail_closed_reasons = [*reasons, *(f"{code} invariant violated" for code in violations)]
+    fail_closed = bool(fail_closed_reasons)
+    decision = "fail_closed" if not linkage_complete else "anomalous" if violations else "clean"
+    evidence = [{**row} for row in rows]
+    return {
+        "decision": decision, "fail_closed": fail_closed, "linkage_complete": linkage_complete,
+        "fail_closed_reasons": fail_closed_reasons, "violations": violations, "evidence": evidence,
+        "path_lookup_failures": path_failures,
+        "invariants": {
+            "D-01": {"status": "violation" if d01 else "pass", "description": "Delete-before-image-section"},
+            "D-02": {"status": "violation" if d02 else "pass", "description": "Unlinked image process without open name"},
+            "D-03": {"status": "pass", "description": "Path lookup failures do not suppress correlated findings"},
+            "D-04": {"status": "pass" if linkage_complete else "fail_closed",
+                     "description": "FILE_OBJECT, CONTROL_AREA, and parent PID linkage",
+                     "reasons": reasons},
+        },
+    }
+
+
 def score_integrity_trace(telemetry: dict[str, Sequence[object]]) -> float:
     intervals = _finite_values(telemetry.get("intervals", ()))
     actions = [str(value) for value in telemetry.get("actions", ())]

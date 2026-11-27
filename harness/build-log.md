@@ -167,6 +167,21 @@ Source of truth for observed implementation progress and verification evidence. 
 | Transactional customizer edits, conflict preservation, reset/load/save/test synchronization, and immediate next-event resolution | Visual fit, accessibility, and usability across Windows display sizes and user setups |
 | Customized keymap passed through offline sim, fit, audit, and replay | Behavior-model validity for a real application, population, or production domain |
 | Layer 1 stdio/TCP tests and temporary-directory stdio IPC event/log/shutdown smoke | IPC behavior on non-loopback networks or under third-party network policy |
+
+### 2026-11-27 — Phase 06: User-Defined Input Rules & Safe Humanistic Selection
+
+- TDD Red was observed when legacy keymap and rule-configuration tests failed because `KeymapConfig` had no `input_rules` field. Implemented immutable rule/condition loading, candidate filtering before learner preferences, per-key spacing and refresh timing, explicit concrete-key dispatch validation, and behavior timing bounds in the existing application and adapter path.
+- Added offline tests for legacy keymap compatibility, multi-condition applicability including negative thresholds, invalid and conflicting rules, minimum spacing, forced refresh, constrained learner selection, behavior timing bounds, concrete noise-key dispatch, and authority, observation, and breaker gates. The focused Phase 06 module passed 13 tests. No OS hooks, `SendInput`, or blocking Tk mainloop ran.
+- Ran `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 141 passed in 10.73s (pytest 9.2.0, Python 3.13.15).
+- Ran a bounded `--mode sim` CLI smoke with a custom-rule keymap in `TemporaryDirectory` -> exit 0, 8 action rows validated, and the temporary directory was removed.
+- Ran `python -B scripts/verify_workspace.py --strict --json` -> exit 0, `ok: true`, 0 errors, 0 warnings, and no findings.
+- Ran `python -B scripts/verify_workspace.py --strict` -> exit 0, PASS (0 errors, 0 warnings).
+- Ran `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. All changes remain uncommitted on `phase-06-custom-rules-policy`.
+
+| Proven by observed checks | Unproven boundary |
+| --- | --- |
+| Rule parsing, key filtering, conjunction conditions, spacing/refresh deadlines, constrained action scoring, and safety gates through mocked boundaries | Physical key timing and external-application behavior under Windows scheduling |
+| Existing keymaps without rules and all 141 repository tests | Production suitability of any user-selected state thresholds or input rules |
 | Existing live-mode confirmation/window/model gates and mocked adapter composition tests | Real Win32 input delivery, OS-hook behavior, foreground-window races, or external application effects |
 
 ### 2026-11-27 — Phase 05 Tk, IPC Timer, and Customizer View Regression Polish
@@ -177,3 +192,78 @@ Source of truth for observed implementation progress and verification evidence. 
 - Ran python -B scripts/verify_workspace.py --strict --json -> exit 0, ok: true, 0 errors, 0 warnings, and no findings.
 - Ran python -B scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
 - Ran git diff --check -> exit 0. Git emitted informational LF-to-CRLF working-copy notices for existing modified tracked text files.
+
+### 2026-11-27 — Part A: Delete-Pending Image Lifecycle Audit
+- TDD Red was observed when the lifecycle regression module could not import the not-yet-implemented evaluator. Added a pure offline correlator for ordered file, image-section, unlink, and process events, with FILE_OBJECT, CONTROL_AREA, and parent-PID linkage validation.
+- Integrated optional JSON and JSONL lifecycle evidence into --mode audit. Reports include D-01 through D-04 outcomes, source events, path lookup failures, and fail-closed reasons. Tests use synthetic trace files and mocked behavior-model calls.
+- The focused tests/test_phase07_defensive_lifecycle_audit.py run passed 13 tests. The existing Phase 03 CLI audit compatibility test passed.
+- Ran python -B -m pytest tests/ -v -p no:cacheprovider -> exit 0, 154 passed in 6.38s (pytest 9.2.0, Python 3.13.15).
+- Ran python -B scripts/verify_workspace.py --strict -> exit 0, PASS (errors=0, warnings=0).
+- Ran git diff --check -> exit 0. Git emitted informational LF-to-CRLF working-copy notices. No OS hooks, live kernel/ETW calls, delete-pending executables, or Tk mainloop ran.
+
+### 2026-11-27 — Pass B Consumer GUI and Native Runtime
+
+- Replaced the embedded simulator window with the four-component Korean consumer UI. Consumer keymap and input-rule edits save through `ConsumerProfile.save_profile`; validation failures appear in the single status line.
+- Connected `launch_consumer()` to pass its loaded profile and preflighted in-memory backend into `launch_sandbox()`. The consumer runtime uses `RunnerApplication`, the native `BehaviorModel` and `DualStreamOnlineAgent`, an integrity critic, current keymap/input rules, and in-memory virtual adapters by default. Windows adapters are constructed only after Windows platform, explicit confirmation, and non-empty title checks.
+- Added headless UI/runtime tests, mocked launcher execution, and profile persistence assertions. Tests do not run Tk `mainloop()`, live Win32 hooks, `ctypes` injection, or `pynput`. Confirmed the obsolete audit/keymap/rules view modules have no remaining references and removed them.
+- `python -B -m pytest tests/test_phase05_sandbox_and_cli.py tests/test_phase07_hierarchical_ui.py tests/test_consumer_runtime.py tests/test_pass_a_consumer_entry.py -q -p no:cacheprovider` -> exit 0, 32 passed.
+- `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 178 passed in 6.39s (pytest 9.2.0, Python 3.13.15).
+- Side-effect-free launcher check `python -B -m pytest tests/test_pass_a_consumer_entry.py::test_launcher_check_uses_mocked_subprocess_without_starting_process -v -p no:cacheprovider` -> exit 0, 1 passed. The test replaces `subprocess.run` with a mock and starts no process.
+- `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. All changes remain uncommitted.
+
+### 2026-11-28 — Blueprint Canvas Visual Layout and Interaction Regression Fix
+
+- Reworked graph reconstruction into compact five-column lanes at x positions 16, 152, 288, 424, and 560 with 110x50 visual nodes. Rule lanes stack below the prior lane with dynamic clearance, and new rules use the lowest existing node plus 76 pixels. Multi-condition and multi-target graphs remain within the 720-pixel canvas width without overlapping node boxes.
+- Added a Blueprint grid, colored node header accents, concise two-line Korean labels with live values, scrollregion configuration, and optional Tk scrollbars. Existing mock-Tk paths continue to operate without Canvas or Scrollbar classes.
+- Added wire hit testing and selected-wire highlighting, drag preview wires, click/drag connection handling, disconnect support, and status-line error routing for illegal graph connections. Rule add/remove now rerenders the canvas. Added selected-node application for target, timer, and condition edits.
+- Added regression coverage for multi-rule geometry, strict X bounds, wire selection and disconnection, illegal-connection callbacks, port highlighting, drag-to-connect, node movement, and node editing.
+- `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 195 passed in 6.80s (pytest 9.2.0, Python 3.13.15).
+- `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. All changes remain uncommitted.
+
+### 2026-11-28 — Blueprint Node-and-Wire Consumer Settings
+
+- Added `BlueprintGraph` with typed trigger, condition, timer, action, and key-target nodes. Legal edges, cycle prevention, ordered condition compilation, configured-key validation, timing validation, and transactional failure behavior are enforced in the graph model.
+- Added deterministic graph reconstruction from immutable `KeymapConfig.input_rules` and compilation back to ordered `InputRule` tuples. Accepted graph application updates the active bridge keymap and uses the existing profile persistence callback.
+- Added a headless `BlueprintCanvas` with movable nodes, port highlighting, drag-to-connect, curved `Canvas` wires, disconnection, node editing, and Korean connection guidance. Existing consumer controls and runtime entry points remain in place.
+- Added graph/model tests and fake-Canvas interaction coverage for round trips, illegal/incomplete graphs, clean-state rejection, persistence, node placement, port feedback, connection editing, and wire rendering.
+- `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 193 passed in 7.20s (pytest 9.2.0, Python 3.13.15).
+- `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. All changes remain uncommitted.
+
+### 2026-11-27 — Windows Batch Launcher CRLF Regression
+
+- Rewrote `Adaptive Runner.cmd` as UTF-8 without BOM with strict CRLF endings and label-based control flow. It prefers the checkout virtualenv, then `py -3`, then `python`, and reports startup failure cleanly. Added `.gitattributes` rules to preserve CRLF for `.cmd` and `.bat` files.
+- Added byte-level newline/BOM assertions and a real `cmd.exe /d /c` regression using an isolated checkout copy and temporary failing `py.cmd` shim. The test verifies the expected Python module arguments, startup-failure path, and absence of “is not recognized” parser errors.
+- First full-suite run exposed an independent intermittent Pause/worker race. Pause now uses the authority's idempotent fail-closed transition at the step boundary. Focused runtime and launcher tests passed afterward.
+- `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 179 passed in 9.38s (pytest 9.2.0, Python 3.13.15).
+
+### 2026-11-27 — Consumer Dropdown UI Refinement
+
+- Replaced free-form key/rule/condition/timing inputs with readonly dropdowns backed by the validated key domain, configured action/noise keys, state indexes 0–13, supported comparison operators, numeric presets, and bounded spacing/refresh presets. Conditions are represented as zero or more structured rows.
+- Added injectable window-title enumeration. The default provider is called only after Windows target mode is selected, and runtime configuration still requires a selected title and explicit confirmation. UI tests use a provider stub and never call Win32 enumeration.
+- Updated README consumer guidance and headless UI tests for dropdown domains, condition serialization, interval validation, persistence, and target selection feedback.
+- `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 180 passed in 8.25s (pytest 9.2.0, Python 3.13.15).
+- `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. Changes remain uncommitted.
+
+### 2026-11-28 — Physical Win32 Key Transmission Regression Fix
+
+- Added red-first mocked regressions for consumer attribution identity, recoverable foreground mismatch, scan-code and extended-key payloads, hook metadata, hook setup diagnostics, and consumer focus/override/arm/shutdown transitions.
+- Unified the consumer Windows sensor/controller `EventAttribution` instance and reinforced the same invariant in `RunnerApplication`. Configured keymaps now propagate to both adapters and their underlying APIs.
+- Foreground mismatch is represented as a recoverable wait. It no longer trips the breaker or dispatches input while the target title is not foreground. Focus recovery resumes normal stepping. Human override and shutdown remain authority-gated.
+- Win32 keyboard payloads now include nonzero scan codes and extended flags for arrows and navigation keys. `MapVirtualKeyW` remains optional for mocks and fallback scan tables cover supported keys. `SendInput` and hook setup failures have distinct diagnostics, with privilege isolation mentioned only for `last_error=5`.
+- Hook callbacks record scan code and extended metadata, hook shutdown uses synchronized thread ownership and joins, and worker status updates cannot overwrite a completed stop state.
+- `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 188 passed in 7.05s (pytest 9.2.0, Python 3.13.15).
+- `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. All changes remain uncommitted.
+
+### 2026-11-28 — Unified Blueprint Node Inspector and Palette
+
+- Replaced the separate rule and condition form plus rules Listbox with Blueprint lane and condition-node controls, a selected-node inspector, and the Canvas directly below the inspector. Active node properties are readonly dropdowns, inactive properties are disabled, and inspector changes update the selected node and canvas label immediately.
+- Added graph operations to create wired rule lanes, insert conditions between the trigger and timer, remove condition or extra target nodes with clean reconnections, delete full lanes from the trigger, and reflow later lanes. Graph application remains the profile/runtime commit step.
+- Updated mocked UI and graph regressions and revised the English and Korean consumer README sections. Tests used fake Tk widgets and Canvas only.
+- Ran `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 196 passed in 7.82s (pytest 9.2.0, Python 3.13.15).
+- Ran `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
+- Ran `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. Changes remain uncommitted.

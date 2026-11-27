@@ -1,9 +1,12 @@
 """Behavioral constants shared by the runner modules."""
 
 import json
+import math
+import operator
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 from types import MappingProxyType
 
@@ -100,6 +103,11 @@ _SPECIAL_PYNPUT_NAMES = {
 }
 _TRACKED_KEY_NAMES = ("W", "A", "S", "D", "Q", "E", "R", "F", "SHIFT", "SPACE", "ENTER")
 _ACTION_NAMES = frozenset(ACTIONS) - {"WAIT", "NOISE"}
+_CONDITION_OPERATORS = {
+    "eq": operator.eq, "ne": operator.ne, "lt": operator.lt,
+    "lte": operator.le, "gt": operator.gt, "gte": operator.ge,
+}
+_MAX_RULE_INTERVAL_SECONDS = 3600.0
 
 
 def normalize_key_name(value: object) -> str:
@@ -138,6 +146,17 @@ def key_to_pynput_name(value: object) -> str:
     return _SPECIAL_PYNPUT_NAMES.get(name, name.lower())
 
 
+def supported_key_names() -> tuple[str, ...]:
+    """Return every key name accepted by the canonical key validator."""
+    candidates = (
+        *_SPECIAL_KEY_CODES,
+        *(chr(code) for code in range(ord("A"), ord("Z") + 1)),
+        *(str(value) for value in range(10)),
+        *(f"F{value}" for value in range(1, 13)),
+    )
+    return tuple(dict.fromkeys(normalize_key_name(name) for name in candidates))
+
+
 def normalize_virtual_key(virtual_key: int) -> int:
     """Fold left/right modifier codes into the supported generic key codes."""
     return {
@@ -151,6 +170,89 @@ def normalize_virtual_key(virtual_key: int) -> int:
 
 
 @dataclass(frozen=True)
+class InputCondition:
+    state_index: int
+    operator: str
+    value: float
+
+    def __post_init__(self) -> None:
+        if isinstance(self.state_index, bool) or not isinstance(self.state_index, int):
+            raise TypeError("condition state_index must be an integer")
+        if not 0 <= self.state_index < STATE_DIM:
+            raise ValueError(f"condition state_index must be from 0 through {STATE_DIM - 1}")
+        if not isinstance(self.operator, str) or self.operator not in _CONDITION_OPERATORS:
+            raise ValueError("condition operator must be eq, ne, lt, lte, gt, or gte")
+        object.__setattr__(self, "value", _finite_number(self.value, "condition value"))
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object]) -> "InputCondition":
+        if not isinstance(data, Mapping) or set(data) != {"state_index", "operator", "value"}:
+            raise ValueError("each condition must define state_index, operator, and value")
+        return cls(data["state_index"], data["operator"], data["value"])
+
+    def matches(self, state: Sequence[float]) -> bool:
+        return bool(_CONDITION_OPERATORS[self.operator](state[self.state_index], self.value))
+
+    def to_mapping(self) -> dict[str, object]:
+        return {"state_index": self.state_index, "operator": self.operator, "value": self.value}
+
+
+@dataclass(frozen=True)
+class InputRule:
+    keys: Sequence[str]
+    conditions: Sequence[InputCondition] = ()
+    minimum_interval_seconds: float = 0.0
+    refresh_interval_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        keys = _normalize_key_sequence(self.keys, "input rule keys")
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("input rule keys must be non-empty and unique")
+        object.__setattr__(self, "keys", keys)
+        conditions = _normalize_conditions(self.conditions)
+        object.__setattr__(self, "conditions", conditions)
+        minimum = _finite_interval(self.minimum_interval_seconds, "minimum interval")
+        refresh = self.refresh_interval_seconds
+        if refresh is not None:
+            refresh = _finite_interval(refresh, "refresh interval")
+            if refresh <= 0 or refresh < minimum:
+                raise ValueError("refresh interval must be positive and at least the minimum interval")
+        object.__setattr__(self, "minimum_interval_seconds", minimum)
+        object.__setattr__(self, "refresh_interval_seconds", refresh)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object]) -> "InputRule":
+        allowed = {"keys", "conditions", "minimum_interval_seconds", "refresh_interval_seconds"}
+        if not isinstance(data, Mapping) or set(data) - allowed or "keys" not in data:
+            raise ValueError("input rule must define keys and only supported fields")
+        raw_conditions = data.get("conditions", ())
+        if isinstance(raw_conditions, (str, bytes)) or not isinstance(raw_conditions, Sequence):
+            raise TypeError("input rule conditions must be an array")
+        conditions = tuple(
+            item if isinstance(item, InputCondition) else InputCondition.from_mapping(item)
+            for item in raw_conditions
+        )
+        return cls(
+            data["keys"], conditions,
+            data.get("minimum_interval_seconds", 0.0),
+            data.get("refresh_interval_seconds"),
+        )
+
+    def applies(self, state: Sequence[float]) -> bool:
+        return all(condition.matches(state) for condition in self.conditions)
+
+    def to_mapping(self) -> dict[str, object]:
+        result: dict[str, object] = {"keys": list(self.keys)}
+        if self.conditions:
+            result["conditions"] = [condition.to_mapping() for condition in self.conditions]
+        if self.minimum_interval_seconds:
+            result["minimum_interval_seconds"] = self.minimum_interval_seconds
+        if self.refresh_interval_seconds is not None:
+            result["refresh_interval_seconds"] = self.refresh_interval_seconds
+        return result
+
+
+@dataclass(frozen=True)
 class KeymapConfig:
     """Immutable normalized keyboard bindings for actions and observations."""
 
@@ -159,6 +261,7 @@ class KeymapConfig:
     arm_toggle_key: str = "CAPS_LOCK"
     shutdown_key: str = "PAUSE"
     tracked_keys: Sequence[str] = _TRACKED_KEY_NAMES
+    input_rules: Sequence[InputRule] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.action_keys, Mapping):
@@ -193,11 +296,18 @@ class KeymapConfig:
             raise ValueError(f"tracked_keys must contain exactly {KEYBOARD_DIM} keys")
         object.__setattr__(self, "tracked_keys", normalized_tracked)
 
+        rules = _normalize_input_rules(self.input_rules)
+        available_keys = set(normalized_actions.values()) | set(normalized_noise)
+        reserved_keys = {arm_key, shutdown_key}
+        if any(key not in available_keys or key in reserved_keys for rule in rules for key in rule.keys):
+            raise ValueError("input rule keys must match an available action key or noise key")
+        object.__setattr__(self, "input_rules", rules)
+
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "KeymapConfig":
         if not isinstance(data, Mapping):
             raise ValueError("keymap JSON root must be an object")
-        allowed = {"action_keys", "noise_keys", "arm_toggle_key", "shutdown_key", "tracked_keys"}
+        allowed = {"action_keys", "noise_keys", "arm_toggle_key", "shutdown_key", "tracked_keys", "input_rules"}
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(f"unknown keymap fields: {', '.join(sorted(map(str, unknown)))}")
@@ -209,6 +319,7 @@ class KeymapConfig:
             arm_toggle_key=data.get("arm_toggle_key", "CAPS_LOCK"),
             shutdown_key=data.get("shutdown_key", "PAUSE"),
             tracked_keys=data.get("tracked_keys", _TRACKED_KEY_NAMES),
+            input_rules=data.get("input_rules", ()),
         )
 
     @property
@@ -242,19 +353,61 @@ class KeymapConfig:
         return next((name for name in names if key_to_vk(name) == virtual_key), None)
 
     def to_mapping(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "action_keys": dict(self.action_keys),
             "noise_keys": list(self.noise_keys),
             "arm_toggle_key": self.arm_toggle_key,
             "shutdown_key": self.shutdown_key,
             "tracked_keys": list(self.tracked_keys),
         }
+        if self.input_rules:
+            result["input_rules"] = [rule.to_mapping() for rule in self.input_rules]
+        return result
 
 
 def _normalize_key_sequence(value: object, field_name: str) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         raise TypeError(f"{field_name} must be an array of key strings")
     return tuple(normalize_key_name(key) for key in value)
+
+
+def _finite_number(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{field_name} must be a number")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be finite")
+    return number
+
+
+def _finite_interval(value: object, field_name: str) -> float:
+    number = _finite_number(value, field_name)
+    if not 0.0 <= number <= _MAX_RULE_INTERVAL_SECONDS:
+        raise ValueError(f"{field_name} must be finite and from 0 through {_MAX_RULE_INTERVAL_SECONDS:g}")
+    return number
+
+
+def _normalize_conditions(value: object) -> tuple[InputCondition, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError("input rule conditions must be an array")
+    if any(not isinstance(condition, InputCondition) for condition in value):
+        raise TypeError("input rule conditions must contain InputCondition values")
+    return tuple(value)
+
+
+def _normalize_input_rules(value: object) -> tuple[InputRule, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError("input_rules must be an array")
+    rules = tuple(
+        item if isinstance(item, InputRule) else InputRule.from_mapping(item)
+        for item in value
+    )
+    if any(not isinstance(rule, InputRule) for rule in rules):
+        raise TypeError("input_rules must contain rule objects")
+    return rules
 
 
 def default_keymap() -> KeymapConfig:

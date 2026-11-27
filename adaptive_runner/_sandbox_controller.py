@@ -1,11 +1,24 @@
 """Headless controller joining simulator events to the adaptive-runner bridge."""
 
+import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from io_simulator import Simulator
 
+from .integrity_critic import evaluate_delete_pending_lifecycle
 from .keymap_customizer import KeymapCustomizerSession
 from .simulator_bridge import AdaptiveRunnerBridge, KeyResolution
+from .consumer_graph import BlueprintGraph, GraphValidationError
+
+_SECTIONS = ("overview", "keymap", "rules", "audit")
+_SECTION_TITLES = ("Sandbox & Live Telemetry", "Keymap Studio", "Input Rules", "Defensive Audit")
+_SECTION_GUIDANCE = (
+    "Review sandbox telemetry while testing simulated input.",
+    "Edit bindings, test key resolution, then save a keymap.",
+    "Add conditional rules and review their active key sets.",
+    "Evaluate synthetic or file-loaded lifecycle evidence.",
+)
 
 
 class SandboxStudioController:
@@ -14,6 +27,7 @@ class SandboxStudioController:
         if not isinstance(self.simulator, Simulator):
             raise TypeError("simulator must be a Simulator")
         self.session = KeymapCustomizerSession(keymap)
+        self.graph = BlueprintGraph.from_keymap(self.session.keymap)
         self.state_output = None if state_output is None else Path(state_output)
         if self.state_output is not None:
             self.state_output.parent.mkdir(parents=True, exist_ok=True)
@@ -23,10 +37,45 @@ class SandboxStudioController:
         self._last_resolution = None
         self._last_reward = 0.0
         self._validation = ("Ready. Focus the target area and press a key.", "info")
+        self._active_section = "overview"
+        self._last_lifecycle_report = None
 
     @property
     def keymap(self):
         return self.session.keymap
+
+    @property
+    def active_section(self):
+        return self._active_section
+
+    @property
+    def workflow_summary(self):
+        step = _SECTIONS.index(self._active_section)
+        status = "complete" if (self._active_section == "audit" and self._last_lifecycle_report) else "ready"
+        return {
+            "active_section": self._active_section,
+            "section_title": _SECTION_TITLES[step],
+            "guidance": _SECTION_GUIDANCE[step],
+            "status": status,
+            "progress": {"step": step + 1, "total": len(_SECTIONS)},
+            "progress_fraction": (step + 1) / len(_SECTIONS),
+        }
+
+    def select_section(self, section):
+        if not isinstance(section, str) or section.strip().casefold() not in _SECTIONS:
+            raise ValueError(f"unknown studio section: {section!r}")
+        self._active_section = section.strip().casefold()
+        return self._active_section
+
+    @property
+    def input_rule_rows(self):
+        return tuple({
+            "index": index,
+            "keys": tuple(rule.keys),
+            "conditions": tuple(condition.to_mapping() for condition in rule.conditions),
+            "minimum_interval_seconds": rule.minimum_interval_seconds,
+            "refresh_interval_seconds": rule.refresh_interval_seconds,
+        } for index, rule in enumerate(self.keymap.input_rules))
 
     @property
     def rows(self):
@@ -51,7 +100,80 @@ class SandboxStudioController:
             "validation_message": self._validation[0],
             "validation_level": self._validation[1],
             "capture_target": self._capture_target,
+            "workflow": self.workflow_summary,
+            "lifecycle_audit": self._last_lifecycle_report,
         }
+
+    def add_input_rule(self, value):
+        try:
+            rule = self.session.add_input_rule(value)
+        except (TypeError, ValueError) as exc:
+            self._set_validation(str(exc), "error")
+            return None
+        self.bridge.keymap = self.keymap
+        self.graph = BlueprintGraph.from_keymap(self.keymap)
+        self._set_validation(f"Added input rule for {', '.join(rule.keys)}.", "success")
+        return rule
+
+    def validate_input_rule(self, value):
+        try:
+            rule = self.session.validate_input_rule(value)
+        except (TypeError, ValueError) as exc:
+            self._set_validation(str(exc), "error")
+            return None
+        self._set_validation(f"Input rule for {', '.join(rule.keys)} is valid.", "success")
+        return rule
+
+    def remove_input_rule(self, index):
+        try:
+            self.session.remove_input_rule(index)
+        except (TypeError, ValueError, IndexError) as exc:
+            self._set_validation(str(exc), "error")
+            return None
+        self.bridge.keymap = self.keymap
+        self.graph = BlueprintGraph.from_keymap(self.keymap)
+        self._set_validation("Input rule removed.", "success")
+        return self.keymap
+
+    def evaluate_lifecycle_trace(self, events):
+        try:
+            if isinstance(events, (str, bytes)) or not isinstance(events, Sequence):
+                raise TypeError("lifecycle events must be an array")
+            report = evaluate_delete_pending_lifecycle(events)
+        except (TypeError, ValueError) as exc:
+            self._set_validation(str(exc), "error")
+            return None
+        self._active_section = "audit"
+        self._last_lifecycle_report = report
+        level = "error" if report["fail_closed"] else "success"
+        self._set_validation(f"Lifecycle audit: {report['decision']}.", level)
+        return report
+
+    def load_lifecycle_trace(self, path):
+        try:
+            content = Path(path).read_text(encoding="utf-8")
+            try:
+                events = json.loads(content)
+            except json.JSONDecodeError:
+                events = [json.loads(line) for line in content.splitlines() if line.strip()]
+            if isinstance(events, Mapping):
+                events = events.get("events", events.get("lifecycle"))
+            return self.evaluate_lifecycle_trace(events)
+        except (OSError, TypeError, ValueError) as exc:
+            self._set_validation(str(exc), "error")
+            return None
+
+    def run_sample_lifecycle_audit(self, preset="normal"):
+        if not isinstance(preset, str):
+            self._set_validation("lifecycle preset must be a string", "error")
+            return None
+        name = preset.strip().upper()
+        if name == "NORMAL":
+            name = "normal"
+        if name not in ("normal", "D-01", "D-02", "D-03", "D-04"):
+            self._set_validation(f"unknown lifecycle preset: {preset!r}", "error")
+            return None
+        return self.evaluate_lifecycle_trace(_sample_lifecycle_events(name))
 
     def begin_capture(self, target_field):
         field = self._field_name(target_field)
@@ -90,12 +212,14 @@ class SandboxStudioController:
             self._set_validation(message, "error")
             return None
         self.bridge.keymap = self.keymap
+        self.graph = BlueprintGraph.from_keymap(self.keymap)
         self._set_validation(f"{field} is now bound to {self._binding(field)}.", "success")
         return self.keymap
 
     def reset_default(self):
         self.session.reset_default()
         self.bridge.keymap = self.keymap
+        self.graph = BlueprintGraph.from_keymap(self.keymap)
         self._capture_target = None
         self._set_validation("Default keymap restored.", "success")
         return self.keymap
@@ -107,8 +231,22 @@ class SandboxStudioController:
             self._set_validation(str(exc), "error")
             return None
         self.bridge.keymap = loaded
+        self.graph = BlueprintGraph.from_keymap(self.keymap)
         self._set_validation(f"Loaded keymap from {path}.", "success")
         return loaded
+
+    def apply_blueprint(self, graph=None):
+        candidate_graph = self.graph if graph is None else graph
+        try:
+            rules = candidate_graph.compile()
+            self.session.set_input_rules(rules)
+        except (GraphValidationError, TypeError, ValueError) as exc:
+            self._set_validation(str(exc), "error")
+            return None
+        self.graph = BlueprintGraph.from_keymap(self.keymap)
+        self.bridge.keymap = self.keymap
+        self._set_validation("Blueprint applied.", "success")
+        return self.keymap
 
     def save_keymap(self, path):
         try:
@@ -169,3 +307,26 @@ class SandboxStudioController:
     @staticmethod
     def _milliseconds(seconds):
         return None if seconds is None else round(seconds * 1000, 3)
+
+
+def _sample_lifecycle_events(preset):
+    events = [{"event": "T0_FILE_OPEN", "FILE_OBJECT": "fo-sample"}]
+    if preset == "D-01":
+        events.append({"event": "T1_DELETE_MARKED", "FILE_OBJECT": "fo-sample"})
+    image = {"event": "T2_IMAGE_SECTION", "FILE_OBJECT": "fo-sample", "CONTROL_AREA": "ca-sample"}
+    events.append(image)
+    if preset in ("D-02", "D-03"):
+        events.append({
+            "event": "T3_NAMESPACE_UNLINKED",
+            "FILE_OBJECT": "fo-sample",
+            "status": "STATUS_OBJECT_NAME_NOT_FOUND" if preset == "D-03" else "ok",
+        })
+    events.append({
+        "event": "T4_ANOMALOUS_PROCESS",
+        "CONTROL_AREA": "ca-sample",
+        "ParentPID": 41,
+        "FileOpenNameAvailable": preset != "D-02",
+    })
+    if preset == "D-04":
+        image.pop("CONTROL_AREA")
+    return events
