@@ -341,6 +341,10 @@ pub fn get_runtime_snapshot(state: State<'_, AppState>) -> RuntimeSnapshot {
 pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> {
     let snap = build_snapshot(&state.runtime);
     let target = state.runtime.target_snapshot();
+    let hooks_ok = state.runtime.hooks_installed();
+    let vision_online = crate::vision_adapter::HttpWatcherGateAdapter::probe_localhost_online(
+        std::time::Duration::from_millis(200),
+    );
     let cadence_detail = if snap.breaker_tripped {
         format!("Tripped · {}", snap.breaker_reason)
     } else if snap.waiting_for_focus {
@@ -368,20 +372,24 @@ pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> 
             label: "Visual Observer".into(),
             detail: if snap.waiting_for_focus {
                 format!("Waiting focus: {}", target.title)
+            } else if vision_online {
+                "Connected · SCHALE Vision (8000)".into()
             } else {
-                "Active · Focus & Bounds".into()
+                "Focus Only · Vision Offline".into()
             },
-            connected: !snap.waiting_for_focus,
+            connected: !snap.waiting_for_focus && vision_online,
         },
         AdapterStatusItem {
             id: "sensor_hook".into(),
             label: "Sensor Hook".into(),
             detail: if snap.authority_state == "human_takeover" {
                 "Override · Human Active".into()
+            } else if hooks_ok {
+                "Connected · Win32 LL Hook".into()
             } else {
-                "Connected · Global Hotkeys & Input".into()
+                "Inactive · Hook Not Installed".into()
             },
-            connected: true,
+            connected: hooks_ok,
         },
         AdapterStatusItem {
             id: "controller_adapter".into(),

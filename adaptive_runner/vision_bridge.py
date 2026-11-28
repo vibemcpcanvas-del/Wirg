@@ -1,0 +1,104 @@
+"""Pluggable Safety Gate adapter & thin HTTP watcher client (`myoi`-compatible)."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol
+from uuid import uuid4
+
+DEFAULT_WATCHER_BASE_URL = "http://127.0.0.1:8000"
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    halt: bool
+    source: str = ""
+    reason: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class SafetyGateAdapter(Protocol):
+    def is_online(self) -> bool: ...
+    def evaluate_gate(self) -> GateDecision: ...
+
+
+class HttpWatcherGateAdapter:
+    """Thin HTTP client delegating detection interpretation to caller predicate."""
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_WATCHER_BASE_URL,
+        *,
+        gate_id: str = "http_watcher",
+        timeout_seconds: float = 1.5,
+        use_cloud: bool = False,
+        use_onnx: bool = True,
+        conf: float = 0.25,
+        imgsz: int = 640,
+        evaluator: Callable[[dict[str, Any]], GateDecision] | None = None,
+        opener: Callable[..., object] | None = None,
+    ) -> None:
+        self.gate_id = gate_id
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = float(timeout_seconds)
+        self.use_cloud = bool(use_cloud)
+        self.use_onnx = bool(use_onnx)
+        self.conf = float(conf)
+        self.imgsz = int(imgsz)
+        self._evaluator = evaluator or (lambda _pred: GateDecision(halt=False))
+        self._opener = opener
+
+    def _http(self, path: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> bytes:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            method="POST" if data is not None else "GET",
+            headers=headers or {},
+        )
+        if self._opener is not None:
+            return self._opener(req, timeout=self.timeout_seconds)
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            return resp.read()
+
+    def probe_status(self) -> dict[str, Any]:
+        return json.loads(self._http("/api/status").decode("utf-8"))
+
+    def is_online(self) -> bool:
+        try:
+            st = self.probe_status()
+            return str(st.get("status", "")).lower() == "online"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+            return False
+
+    def evaluate_gate(self) -> GateDecision:
+        try:
+            frame = self._http("/api/capture/frame")
+            boundary = f"ar_py_gate_{uuid4().hex}"
+            parts = [
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+                for k, v in (
+                    ("imgsz", str(self.imgsz)),
+                    ("conf", str(self.conf)),
+                    ("useCloud", "true" if self.use_cloud else "false"),
+                    ("useOnnx", "true" if self.use_onnx else "false"),
+                )
+            ]
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frame.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode("utf-8")
+                + frame
+                + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            )
+            raw_pred = self._http(
+                "/api/predict",
+                data=b"".join(parts),
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+            pred = json.loads(raw_pred.decode("utf-8"))
+            if not pred.get("success", False):
+                return GateDecision(halt=False)
+            return self._evaluator(pred)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+            return GateDecision(halt=False)

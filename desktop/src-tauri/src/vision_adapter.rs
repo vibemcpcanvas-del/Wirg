@@ -1,0 +1,320 @@
+//! Extensible Safety Gate adapter interface and thin HTTP transport adapter
+//! for external watcher services (such as `myoi` at `http://127.0.0.1:8000`).
+//! Keeps policy/classification logic completely decoupled from the adapter boundary.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+use thiserror::Error;
+use uuid::Uuid;
+
+pub const DEFAULT_WATCHER_BASE_URL: &str = "http://127.0.0.1:8000";
+pub const DEFAULT_VISION_BASE_URL: &str = DEFAULT_WATCHER_BASE_URL;
+
+#[derive(Debug, Error)]
+pub enum GateAdapterError {
+    #[error("watcher unreachable: {0}")]
+    Unreachable(String),
+    #[error("watcher HTTP error ({status}): {detail}")]
+    Http { status: u16, detail: String },
+    #[error("capture unavailable: {0}")]
+    CaptureUnavailable(String),
+    #[error("invalid watcher payload: {0}")]
+    InvalidPayload(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum GateDecision {
+    Allow,
+    Halt {
+        source: String,
+        reason: String,
+        metadata: Value,
+    },
+}
+
+/// Pluggable gate boundary: any watcher implementation returns `Allow` or `Halt`.
+pub trait SafetyGateAdapter: Send + Sync {
+    fn gate_id(&self) -> &str;
+    fn is_online(&self) -> bool;
+    fn evaluate_gate(&self) -> GateDecision;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisionServerStatus {
+    pub status: String,
+    pub service: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(rename = "apiConfigured", default)]
+    pub api_configured: bool,
+    #[serde(rename = "mockMode", default)]
+    pub mock_mode: bool,
+    #[serde(default)]
+    pub capture: Value,
+    #[serde(default)]
+    pub onnx: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoundingBox {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionDetection {
+    #[serde(rename = "class")]
+    pub class_id: i64,
+    #[serde(default)]
+    pub name: String,
+    pub confidence: f64,
+    #[serde(rename = "box")]
+    pub bbox: BoundingBox,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PredictResponse {
+    pub success: bool,
+    #[serde(rename = "coordinateSpace", default)]
+    pub coordinate_space: String,
+    #[serde(rename = "inferenceWidth", default)]
+    pub inference_width: u32,
+    #[serde(rename = "inferenceHeight", default)]
+    pub inference_height: u32,
+    #[serde(default)]
+    pub results: Vec<VisionDetection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PredictOptions {
+    pub imgsz: u32,
+    pub conf: f64,
+    pub iou: f64,
+    pub use_cloud: bool,
+    pub use_onnx: bool,
+}
+
+impl Default for PredictOptions {
+    fn default() -> Self {
+        Self {
+            imgsz: 640,
+            conf: 0.25,
+            iou: 0.45,
+            use_cloud: false,
+            use_onnx: true,
+        }
+    }
+}
+
+pub fn build_predict_multipart_body(
+    boundary: &str,
+    jpeg_bytes: &[u8],
+    options: &PredictOptions,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(jpeg_bytes.len() + 384);
+    let mut push_field = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    };
+    push_field("imgsz", &options.imgsz.to_string());
+    push_field("conf", &options.conf.to_string());
+    push_field("iou", &options.iou.to_string());
+    push_field("useCloud", if options.use_cloud { "true" } else { "false" });
+    push_field("useOnnx", if options.use_onnx { "true" } else { "false" });
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frame.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(jpeg_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Pure transport + caller-injected predicate adapter for HTTP watcher services (e.g. `myoi`).
+pub struct HttpWatcherGateAdapter {
+    id: String,
+    base_url: String,
+    client: reqwest::blocking::Client,
+    options: PredictOptions,
+    evaluator: Box<dyn Fn(&PredictResponse) -> GateDecision + Send + Sync>,
+}
+
+impl HttpWatcherGateAdapter {
+    pub fn new<F>(
+        id: impl Into<String>,
+        base_url: impl Into<String>,
+        timeout: Duration,
+        options: PredictOptions,
+        evaluator: F,
+    ) -> Result<Self, GateAdapterError>
+    where
+        F: Fn(&PredictResponse) -> GateDecision + Send + Sync + 'static,
+    {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| GateAdapterError::Unreachable(e.to_string()))?;
+        Ok(Self {
+            id: id.into(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            client,
+            options,
+            evaluator: Box::new(evaluator),
+        })
+    }
+
+    pub fn probe_status(&self) -> Result<VisionServerStatus, GateAdapterError> {
+        let resp = self
+            .client
+            .get(format!("{}/api/status", self.base_url))
+            .send()
+            .map_err(|e| GateAdapterError::Unreachable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(GateAdapterError::Http {
+                status: resp.status().as_u16(),
+                detail: resp.text().unwrap_or_default(),
+            });
+        }
+        resp.json::<VisionServerStatus>()
+            .map_err(|e| GateAdapterError::InvalidPayload(e.to_string()))
+    }
+
+    pub fn fetch_frame(&self) -> Result<Vec<u8>, GateAdapterError> {
+        let resp = self
+            .client
+            .get(format!("{}/api/capture/frame", self.base_url))
+            .send()
+            .map_err(|e| GateAdapterError::Unreachable(e.to_string()))?;
+        if resp.status().as_u16() == 503 {
+            return Err(GateAdapterError::CaptureUnavailable(
+                resp.text().unwrap_or_default(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(GateAdapterError::Http {
+                status: resp.status().as_u16(),
+                detail: resp.text().unwrap_or_default(),
+            });
+        }
+        resp.bytes()
+            .map(|b| b.to_vec())
+            .map_err(|e| GateAdapterError::InvalidPayload(e.to_string()))
+    }
+
+    pub fn predict_frame(&self, jpeg_bytes: &[u8]) -> Result<PredictResponse, GateAdapterError> {
+        let boundary = format!("ar_gate_{}", Uuid::new_v4().simple());
+        let body = build_predict_multipart_body(&boundary, jpeg_bytes, &self.options);
+        let resp = self
+            .client
+            .post(format!("{}/api/predict", self.base_url))
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send()
+            .map_err(|e| GateAdapterError::Unreachable(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(GateAdapterError::Http {
+                status: resp.status().as_u16(),
+                detail: resp.text().unwrap_or_default(),
+            });
+        }
+        resp.json::<PredictResponse>()
+            .map_err(|e| GateAdapterError::InvalidPayload(e.to_string()))
+    }
+
+    pub fn probe_localhost_online(timeout: Duration) -> bool {
+        Self::new(
+            "myoi_probe",
+            DEFAULT_WATCHER_BASE_URL,
+            timeout,
+            PredictOptions::default(),
+            |_| GateDecision::Allow,
+        )
+        .ok()
+        .and_then(|adapter| adapter.probe_status().ok())
+        .map(|s| s.status.eq_ignore_ascii_case("online"))
+        .unwrap_or(false)
+    }
+}
+
+impl SafetyGateAdapter for HttpWatcherGateAdapter {
+    fn gate_id(&self) -> &str {
+        &self.id
+    }
+
+    fn is_online(&self) -> bool {
+        self.probe_status()
+            .map(|s| s.status.eq_ignore_ascii_case("online"))
+            .unwrap_or(false)
+    }
+
+    fn evaluate_gate(&self) -> GateDecision {
+        let Ok(frame) = self.fetch_frame() else {
+            return GateDecision::Allow;
+        };
+        match self.predict_frame(&frame) {
+            Ok(pred) if pred.success => (self.evaluator)(&pred),
+            _ => GateDecision::Allow,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestGate<F: Fn() -> GateDecision + Send + Sync> {
+        id: &'static str,
+        online: bool,
+        check: F,
+    }
+
+    impl<F: Fn() -> GateDecision + Send + Sync> SafetyGateAdapter for TestGate<F> {
+        fn gate_id(&self) -> &str {
+            self.id
+        }
+        fn is_online(&self) -> bool {
+            self.online
+        }
+        fn evaluate_gate(&self) -> GateDecision {
+            (self.check)()
+        }
+    }
+
+    #[test]
+    fn custom_gate_adapter_accepts_arbitrary_external_verdict() {
+        let gate = TestGate {
+            id: "custom_watcher",
+            online: true,
+            check: || GateDecision::Halt {
+                source: "custom_watcher".into(),
+                reason: "external trigger condition met".into(),
+                metadata: serde_json::json!({"class": "alert", "confidence": 0.9}),
+            },
+        };
+        assert_eq!(gate.gate_id(), "custom_watcher");
+        assert!(gate.is_online());
+        assert!(matches!(gate.evaluate_gate(), GateDecision::Halt { .. }));
+    }
+
+    #[test]
+    fn parses_watcher_status_and_predict_without_fixed_dims() {
+        let status_json = r#"{"status":"online","service":"SCHALE Tactical Tracking Server","version":"1.0.0"}"#;
+        let parsed: VisionServerStatus = serde_json::from_str(status_json).unwrap();
+        assert_eq!(parsed.status, "online");
+
+        let pred_json = r#"{"success":true,"inferenceWidth":640,"inferenceHeight":640,"results":[{"class":5,"name":"custom_event","confidence":0.88,"box":{"x1":1.0,"y1":2.0,"x2":3.0,"y2":4.0},"source":"onnx_local"}]}"#;
+        let pred: PredictResponse = serde_json::from_str(pred_json).unwrap();
+        assert_eq!(pred.results.len(), 1);
+        assert_eq!(pred.results[0].name, "custom_event");
+    }
+}

@@ -7,6 +7,8 @@ pub mod platform_io;
 pub mod project_store;
 pub mod rules;
 pub mod runner;
+pub mod telemetry_adapter;
+pub mod vision_adapter;
 pub mod win32_io;
 
 use commands::{build_snapshot, AppState};

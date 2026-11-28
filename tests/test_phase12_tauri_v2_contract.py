@@ -71,6 +71,8 @@ class TestTauriV2ContractParity(unittest.TestCase):
             "src/motor.rs",
             "src/llm.rs",
             "src/runner.rs",
+            "src/telemetry_adapter.rs",
+            "src/vision_adapter.rs",
             "src/commands.rs",
             "tests/e2e_safety_and_motor.rs",
         ]
@@ -78,6 +80,10 @@ class TestTauriV2ContractParity(unittest.TestCase):
             path = SRC_TAURI / rel
             self.assertTrue(path.is_file(), f"Missing Rust file: {rel}")
             self.assertGreater(path.stat().st_size, 60, f"Rust file unexpectedly empty: {rel}")
+        self.assertTrue(
+            (ROOT / "harness/context/ar-hub-protocol.md").is_file(),
+            "Missing AR Hub 3-subsystem protocol specification",
+        )
 
     def test_windows_release_script_runs_cargo_test_before_bundle(self) -> None:
         script = (DESKTOP / "scripts/build_windows_release.ps1").read_text(encoding="utf-8")

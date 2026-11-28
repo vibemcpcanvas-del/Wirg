@@ -160,6 +160,21 @@ impl RunnerRuntime {
             .collect()
     }
 
+    pub fn hooks_installed(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            return self
+                .hook_guard
+                .lock()
+                .map(|g| g.as_ref().map(|h| h.is_installed()).unwrap_or(false))
+                .unwrap_or(false);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     pub fn install_global_hotkeys(self: &Arc<Self>) {
         #[cfg(target_os = "windows")]
         {

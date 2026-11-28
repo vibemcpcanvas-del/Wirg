@@ -687,6 +687,7 @@ pub mod win32_native {
 
     pub struct GlobalHookGuard {
         thread_id: Arc<AtomicU32>,
+        hooks_installed: Arc<AtomicBool>,
     }
 
     impl GlobalHookGuard {
@@ -699,7 +700,12 @@ pub mod win32_native {
             HOOK_ACTIVE.store(armed, Ordering::Relaxed);
         }
 
+        pub fn is_installed(&self) -> bool {
+            self.hooks_installed.load(Ordering::Acquire)
+        }
+
         pub fn stop(&self) {
+            self.hooks_installed.store(false, Ordering::Release);
             let tid = self.thread_id.load(Ordering::Acquire);
             if tid != 0 {
                 unsafe {
@@ -731,7 +737,9 @@ pub mod win32_native {
         }
 
         let thread_id = Arc::new(AtomicU32::new(0));
+        let hooks_installed = Arc::new(AtomicBool::new(false));
         let tid_clone = Arc::clone(&thread_id);
+        let installed_clone = Arc::clone(&hooks_installed);
 
         thread::Builder::new()
             .name("adaptive-win32-hooks".into())
@@ -740,10 +748,12 @@ pub mod win32_native {
                 tid_clone.store(tid, Ordering::Release);
                 let k_hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, 0, 0);
                 let m_hook = SetWindowsHookExW(WH_MOUSE_LL, ll_mouse_proc, 0, 0);
+                installed_clone.store(k_hook != 0 && m_hook != 0, Ordering::Release);
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
 
+                installed_clone.store(false, Ordering::Release);
                 if k_hook != 0 {
                     UnhookWindowsHookEx(k_hook);
                 }
@@ -763,7 +773,10 @@ pub mod win32_native {
             })
             .expect("failed to spawn hook signal dispatcher");
 
-        GlobalHookGuard { thread_id }
+        GlobalHookGuard {
+            thread_id,
+            hooks_installed,
+        }
     }
 
     #[cfg(test)]
