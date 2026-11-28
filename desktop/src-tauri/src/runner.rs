@@ -10,6 +10,8 @@ use crate::rules::{
     BehaviorRule, InputRule, KeymapConfig, PoolFullPolicy, PoolRetriggerPolicy, RuleTrigger,
     STATE_DIM,
 };
+use crate::telemetry_adapter::HubTelemetryFrame;
+use crate::vision_adapter::{GateDecision, SafetyGateAdapter};
 #[cfg(not(target_os = "windows"))]
 use crate::win32_io::SensorAdapter;
 use crate::win32_io::{
@@ -18,7 +20,7 @@ use crate::win32_io::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,6 +66,12 @@ impl Default for TargetSelection {
 
 pub type DispatchObserver = Arc<dyn Fn(&ExecutedKeyEvent) + Send + Sync>;
 pub type StateObserver = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchSource {
+    BehaviorRule,
+    InputRule(usize),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimerSlot {
@@ -397,6 +405,9 @@ pub struct RunnerRuntime {
     pub last_benchmark_report: Mutex<Option<BenchmarkReport>>,
     pub waiting_for_focus: AtomicBool,
     pub recent_events: Mutex<VecDeque<ExecutedKeyEvent>>,
+    pub total_dispatched: AtomicUsize,
+    pub safety_gate: Mutex<Option<Arc<dyn SafetyGateAdapter>>>,
+    pub latest_signals: Mutex<BTreeMap<String, f64>>,
     pending_hook_keys: Mutex<VecDeque<String>>,
     worker_active: Arc<AtomicBool>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
@@ -421,6 +432,9 @@ impl RunnerRuntime {
             last_benchmark_report: Mutex::new(None),
             waiting_for_focus: AtomicBool::new(false),
             recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
+            total_dispatched: AtomicUsize::new(0),
+            safety_gate: Mutex::new(None),
+            latest_signals: Mutex::new(BTreeMap::new()),
             pending_hook_keys: Mutex::new(VecDeque::with_capacity(16)),
             worker_active: Arc::new(AtomicBool::new(false)),
             worker_handle: Mutex::new(None),
@@ -428,6 +442,24 @@ impl RunnerRuntime {
             #[cfg(target_os = "windows")]
             hook_guard: Mutex::new(None),
         })
+    }
+
+    pub fn set_safety_gate(&self, gate: Option<Arc<dyn SafetyGateAdapter>>) {
+        *self.safety_gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    pub fn update_telemetry(&self, frame: HubTelemetryFrame) {
+        *self
+            .latest_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = frame.signals;
+    }
+
+    pub fn latest_signals_snapshot(&self) -> BTreeMap<String, f64> {
+        self.latest_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_observers(&self, on_dispatch: DispatchObserver, on_state: StateObserver) {
@@ -575,28 +607,7 @@ impl RunnerRuntime {
                             rt.notify_state();
                         }
                         HookSignal::HumanInput(maybe_vk) => {
-                            if let Some(vk) = maybe_vk {
-                                if let Some(kname) = vk_to_key_name(vk as u16) {
-                                    let mut q = rt
-                                        .pending_hook_keys
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if q.len() >= 16 {
-                                        q.pop_front();
-                                    }
-                                    q.push_back(kname);
-                                }
-                            }
-                            if rt.authority.state() == AuthorityState::Armed {
-                                let now = now_seconds();
-                                if rt.authority.human_input(now) {
-                                    *rt.last_status_detail
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner()) =
-                                        "Human override detected — paused 4.0s".into();
-                                    rt.notify_state();
-                                }
-                            }
+                            rt.process_human_input(maybe_vk, now_seconds());
                         }
                     }
                 },
@@ -607,6 +618,39 @@ impl RunnerRuntime {
         {
             let _ = self;
         }
+    }
+
+    fn process_human_input(&self, maybe_vk: Option<u32>, now: f64) {
+        if let Some(vk) = maybe_vk {
+            if let Some(kname) = vk_to_key_name(vk as u16) {
+                let mut q = self
+                    .pending_hook_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if q.len() >= 16 {
+                    q.pop_front();
+                }
+                q.push_back(kname);
+            }
+        }
+        if self.authority.human_input(now) {
+            *self
+                .last_status_detail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                "Human override detected — paused 4.0s".into();
+            self.notify_state();
+        }
+    }
+
+    fn evaluate_safety_gate(&self) -> Option<GateDecision> {
+        let gate = self
+            .safety_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        gate.map(|adapter| adapter.evaluate_gate())
     }
 
     fn set_hook_armed(&self, armed: bool) {
@@ -662,6 +706,7 @@ impl RunnerRuntime {
         };
 
         if !self.worker_active.swap(true, Ordering::AcqRel) {
+            self.total_dispatched.store(0, Ordering::Release);
             let rt = Arc::clone(self);
             let handle = thread::Builder::new()
                 .name("adaptive-runner-worker".into())
@@ -723,6 +768,7 @@ impl RunnerRuntime {
     fn run_loop(self: Arc<Self>) {
         let mut last_fired: HashMap<usize, Instant> = HashMap::new();
         let mut next_jittered_wait: HashMap<usize, f64> = HashMap::new();
+        let mut rule_key_cursor: HashMap<usize, usize> = HashMap::new();
         let mut rule_cursor: usize = 0;
         let mut seq: u64 = 0;
         let mut telemetry = IntegrityTelemetry::default();
@@ -770,6 +816,11 @@ impl RunnerRuntime {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let state_vec = *self.state_vector.lock().unwrap_or_else(|e| e.into_inner());
+            let signals = self
+                .latest_signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let rules = &km.input_rules;
             if !km.behavior_rules.is_empty() && pending_behavior_keys.is_empty() {
                 let incoming_hook_key = self
@@ -785,7 +836,7 @@ impl RunnerRuntime {
                     &km,
                     now_mono.duration_since(loop_start),
                     incoming_hook_key.as_deref(),
-                    None,
+                    Some(&signals),
                 );
                 let label = step_out
                     .fired_rule_ids
@@ -802,9 +853,10 @@ impl RunnerRuntime {
             }
 
             // Pick next eligible due rule: pending behavior rule keys first, then InputRule round-robin.
-            let mut chosen: Option<(usize, String, f64)> = None;
+            let mut chosen: Option<(DispatchSource, String, f64)> = None;
+            let mut selected_key_cursor: Option<(usize, usize)> = None;
             if let Some((_label, bkey)) = pending_behavior_keys.pop_front() {
-                chosen = Some((0, bkey, 0.08));
+                chosen = Some((DispatchSource::BehaviorRule, bkey, 0.08));
             } else {
                 for offset in 0..rules.len() {
                     let idx = (rule_cursor + offset) % rules.len();
@@ -829,8 +881,12 @@ impl RunnerRuntime {
                         m.sample_rule_jitter_seconds(base_wait, min_req)
                     });
                     if elapsed_s >= target_wait {
-                        let key = rule.keys[0].clone();
-                        chosen = Some((idx, key, target_wait));
+                        let cursor = rule_key_cursor.get(&idx).copied().unwrap_or(0);
+                        let Some((key, next_cursor)) = select_round_robin_key(rule, cursor) else {
+                            continue;
+                        };
+                        chosen = Some((DispatchSource::InputRule(idx), key, target_wait));
+                        selected_key_cursor = Some((idx, next_cursor));
                         rule_cursor = (idx + 1) % rules.len();
                         let mut m = self.motor.lock().unwrap_or_else(|e| e.into_inner());
                         next_jittered_wait
@@ -840,7 +896,7 @@ impl RunnerRuntime {
                 }
             }
 
-            let Some((rule_idx, key, _target_wait)) = chosen else {
+            let Some((source, key, _target_wait)) = chosen else {
                 thread::sleep(Duration::from_millis(45));
                 continue;
             };
@@ -850,13 +906,32 @@ impl RunnerRuntime {
                 m.sample_key_timing(&key, None)
             };
 
+            if let Some(GateDecision::Halt { source, reason, .. }) = self.evaluate_safety_gate() {
+                self.authority.fail_closed();
+                self.worker_active.store(false, Ordering::Release);
+                *self
+                    .last_status_detail
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = if source.trim().is_empty() {
+                    format!("Safety gate halted: {reason}")
+                } else {
+                    format!("Safety gate {source} halted: {reason}")
+                };
+                self.notify_state();
+                break;
+            }
+
             let Ok(Some(step)) = self.authority.begin_authorized_step() else {
                 thread::sleep(Duration::from_millis(45));
                 continue;
             };
 
+            let action_id = match source {
+                DispatchSource::BehaviorRule => "BEHAVIOR".to_string(),
+                DispatchSource::InputRule(rule_idx) => format!("RULE_{rule_idx}"),
+            };
             let action = KinematicAction {
-                action_id: format!("RULE_{rule_idx}"),
+                action_id,
                 kind: ActionKind::Key,
                 key: Some(key.clone()),
                 dwell_duration: (dwell_ms as f64) / 1000.0,
@@ -878,7 +953,13 @@ impl RunnerRuntime {
                         };
                         controller.dispatch(&action, &step)
                     }
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(all(not(target_os = "windows"), feature = "native-io"))]
+                    {
+                        let controller = crate::platform_io::native_enigo::CrossPlatformEnigoController::new()
+                            .map_err(IoError::InjectionFailed)?;
+                        controller.dispatch(&action, &step)
+                    }
+                    #[cfg(all(not(target_os = "windows"), not(feature = "native-io")))]
                     {
                         let _ = &action;
                         Err(IoError::UnsupportedPlatform)
@@ -913,7 +994,14 @@ impl RunnerRuntime {
                     prev_press_at = Some(press_started_at);
                     prev_dwell_ms = Some(dwell_ms);
                     prev_dispatched_key = Some(key.clone());
-                    last_fired.insert(rule_idx, Instant::now());
+                    if let DispatchSource::InputRule(rule_idx) = source {
+                        last_fired.insert(rule_idx, Instant::now());
+                        if let Some((selected_idx, next_cursor)) = selected_key_cursor {
+                            debug_assert_eq!(selected_idx, rule_idx);
+                            rule_key_cursor.insert(selected_idx, next_cursor);
+                        }
+                    }
+                    self.total_dispatched.fetch_add(1, Ordering::AcqRel);
 
                     telemetry.actions.push(key.clone());
                     if telemetry.intervals.len() > MAX_TELEMETRY_WINDOW {
@@ -1000,6 +1088,11 @@ impl RunnerRuntime {
                     let flight_sleep_ms = (flight_ms.saturating_sub(rollover_ms) as u64).max(35);
                     let slice_end = Instant::now() + Duration::from_millis(flight_sleep_ms);
                     while self.worker_active.load(Ordering::Acquire) && Instant::now() < slice_end {
+                        let remaining = slice_end.saturating_duration_since(Instant::now());
+                        if remaining <= Duration::from_millis(30) {
+                            crate::win32_io::precise_sleep(remaining);
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(30));
                     }
                 }
@@ -1045,6 +1138,14 @@ fn rule_conditions_match(rule: &InputRule, state: &[f64; STATE_DIM]) -> bool {
     })
 }
 
+fn select_round_robin_key(rule: &InputRule, cursor: usize) -> Option<(String, usize)> {
+    if rule.keys.is_empty() {
+        return None;
+    }
+    let index = cursor % rule.keys.len();
+    Some((rule.keys[index].clone(), (index + 1) % rule.keys.len()))
+}
+
 fn now_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1063,6 +1164,170 @@ fn now_millis() -> u64 {
 mod tests {
     use super::*;
     use crate::motor::HabitCalibration;
+    use crate::telemetry_adapter::HubTelemetryFrame;
+
+    struct AlwaysHaltGate;
+
+    impl SafetyGateAdapter for AlwaysHaltGate {
+        fn gate_id(&self) -> &str {
+            "test_gate"
+        }
+
+        fn is_online(&self) -> bool {
+            true
+        }
+
+        fn evaluate_gate(&self) -> GateDecision {
+            GateDecision::Halt {
+                source: "test_gate".into(),
+                reason: "test stop".into(),
+                metadata: serde_json::json!({}),
+            }
+        }
+    }
+
+    #[test]
+    fn human_input_continuously_resets_debounce_during_takeover_and_cooldown() {
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 3));
+        rt.authority.arm().unwrap();
+
+        rt.process_human_input(None, 10.0);
+        assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
+        assert_eq!(rt.authority.deadline(), Some(14.0));
+
+        rt.process_human_input(None, 13.0);
+        assert_eq!(rt.authority.deadline(), Some(17.0));
+        assert_eq!(rt.authority.advance(16.99), AuthorityState::HumanTakeoverDebounce);
+        assert_eq!(rt.authority.advance(17.0), AuthorityState::HandoffCooldown);
+
+        rt.process_human_input(None, 17.25);
+        assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
+        assert_eq!(rt.authority.deadline(), Some(21.25));
+    }
+
+    #[test]
+    fn input_rule_keys_are_selected_round_robin() {
+        let rule = InputRule {
+            keys: vec!["a".into(), "b".into(), "c".into()],
+            conditions: vec![],
+            minimum_interval_seconds: 0.08,
+            refresh_interval_seconds: Some(0.1),
+        };
+        let (a, cursor) = select_round_robin_key(&rule, 0).unwrap();
+        let (b, cursor) = select_round_robin_key(&rule, cursor).unwrap();
+        let (c, cursor) = select_round_robin_key(&rule, cursor).unwrap();
+        let (wrapped, _) = select_round_robin_key(&rule, cursor).unwrap();
+        assert_eq!([a, b, c, wrapped], ["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn behavior_dispatch_does_not_consume_input_rule_zero_cooldown() {
+        use crate::rules::{BehaviorEffect, BehaviorRule, RuleTrigger};
+
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 13));
+        let mut km = KeymapConfig::default();
+        km.input_rules = vec![InputRule {
+            keys: vec!["d".into()],
+            conditions: vec![],
+            minimum_interval_seconds: 0.08,
+            refresh_interval_seconds: Some(5.0),
+        }];
+        km.behavior_rules = vec![BehaviorRule {
+            id: "once".into(),
+            priority: 1,
+            trigger: RuleTrigger::OnInterval { seconds: 100.0 },
+            guards: vec![],
+            effects: vec![BehaviorEffect::DispatchKeys {
+                keys: vec!["x".into()],
+            }],
+        }];
+        rt.update_keymap(km);
+        rt.start().unwrap();
+        thread::sleep(Duration::from_millis(700));
+        rt.pause();
+
+        let actions = rt.sandbox.dispatched_actions();
+        assert!(actions.iter().any(|a| a.action_id == "BEHAVIOR"));
+        assert!(actions.iter().any(|a| a.action_id == "RULE_0"));
+    }
+
+    #[test]
+    fn safety_gate_halts_before_virtual_dispatch() {
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 23));
+        rt.set_safety_gate(Some(Arc::new(AlwaysHaltGate)));
+        let mut km = KeymapConfig::default();
+        km.input_rules.push(InputRule {
+            keys: vec!["d".into()],
+            conditions: vec![],
+            minimum_interval_seconds: 0.08,
+            refresh_interval_seconds: Some(0.1),
+        });
+        rt.update_keymap(km);
+        rt.start().unwrap();
+        thread::sleep(Duration::from_millis(140));
+
+        assert!(rt.sandbox.dispatched_actions().is_empty());
+        assert!(!rt.worker_active.load(Ordering::Acquire));
+        assert!(rt.status_detail().contains("Safety gate"));
+        rt.pause();
+    }
+
+    #[test]
+    fn telemetry_signal_buffer_reaches_behavior_engine_in_run_loop() {
+        use crate::rules::{BehaviorEffect, BehaviorRule, RuleTrigger};
+
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 31));
+        let mut km = KeymapConfig::default();
+        km.behavior_rules = vec![BehaviorRule {
+            id: "signal_dispatch".into(),
+            priority: 1,
+            trigger: RuleTrigger::OnSignal {
+                signal: "danger".into(),
+                operator: "gte".into(),
+                value: 1.0,
+            },
+            guards: vec![],
+            effects: vec![BehaviorEffect::DispatchKeys {
+                keys: vec!["x".into()],
+            }],
+        }];
+        rt.update_keymap(km);
+        let mut frame = HubTelemetryFrame::default();
+        frame.signals.insert("danger".into(), 1.0);
+        rt.update_telemetry(frame);
+        rt.start().unwrap();
+        thread::sleep(Duration::from_millis(140));
+        rt.pause();
+
+        assert!(rt
+            .sandbox
+            .dispatched_actions()
+            .iter()
+            .any(|action| action.key.as_deref() == Some("x")));
+        assert_eq!(rt.latest_signals_snapshot().get("danger"), Some(&1.0));
+    }
+
+    #[test]
+    fn runtime_snapshot_uses_unbounded_dispatch_counter_beyond_recent_event_window() {
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 37));
+        rt.total_dispatched.store(25, Ordering::Release);
+        for index in 0..MAX_RECENT_EVENTS {
+            rt.record_event(ExecutedKeyEvent {
+                id: format!("ev-{index}"),
+                key: "d".into(),
+                dwell_ms: 50,
+                interval_ms: 300,
+                target: "Sandbox (Virtual)".into(),
+                is_virtual: true,
+                timestamp_ms: index as u64,
+                status: "simulated".into(),
+            });
+        }
+
+        let snapshot = crate::commands::build_snapshot(&rt);
+        assert_eq!(snapshot.recent_events.len(), MAX_RECENT_EVENTS);
+        assert_eq!(snapshot.dispatched_count, 25);
+    }
 
     #[test]
     fn virtual_runtime_worker_dispatches_real_rule_events() {
@@ -1090,6 +1355,7 @@ mod tests {
         assert!(!rt.sandbox.dispatched_actions().is_empty());
         let events = rt.recent_event_list();
         assert!(!events.is_empty());
+        assert_eq!(rt.total_dispatched.load(Ordering::Acquire), events.len());
         assert!(events
             .iter()
             .all(|e| e.is_virtual && e.status == "simulated"));

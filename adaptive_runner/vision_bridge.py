@@ -38,6 +38,7 @@ class HttpWatcherGateAdapter:
         use_onnx: bool = True,
         conf: float = 0.25,
         imgsz: int = 640,
+        fail_closed_on_error: bool = True,
         evaluator: Callable[[dict[str, Any]], GateDecision] | None = None,
         opener: Callable[..., object] | None = None,
     ) -> None:
@@ -48,6 +49,7 @@ class HttpWatcherGateAdapter:
         self.use_onnx = bool(use_onnx)
         self.conf = float(conf)
         self.imgsz = int(imgsz)
+        self.fail_closed_on_error = bool(fail_closed_on_error)
         self._evaluator = evaluator or (lambda _pred: GateDecision(halt=False))
         self._opener = opener
 
@@ -98,7 +100,17 @@ class HttpWatcherGateAdapter:
             )
             pred = json.loads(raw_pred.decode("utf-8"))
             if not pred.get("success", False):
-                return GateDecision(halt=False)
+                return self._error_decision("watcher inference returned success=false")
             return self._evaluator(pred)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
-            return GateDecision(halt=False)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+            return self._error_decision(f"watcher request or payload failed: {exc}")
+
+    def _error_decision(self, reason: str) -> GateDecision:
+        if self.fail_closed_on_error:
+            return GateDecision(
+                halt=True,
+                source=self.gate_id,
+                reason=reason,
+                metadata={"fail_closed_on_error": True},
+            )
+        return GateDecision(halt=False)

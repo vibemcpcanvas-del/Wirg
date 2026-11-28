@@ -14,6 +14,7 @@ use crate::win32_io::{enumerate_target_windows, WindowTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
@@ -96,11 +97,7 @@ pub fn build_snapshot(runtime: &RunnerRuntime) -> RuntimeSnapshot {
     let tripped = runtime.breaker.is_tripped();
     let target = runtime.target_snapshot();
     let recent_events = runtime.recent_event_list();
-    let total_dispatched = if target.mode == TargetMode::Virtual {
-        runtime.sandbox.dispatched_actions().len()
-    } else {
-        recent_events.len()
-    };
+    let total_dispatched = runtime.total_dispatched.load(Ordering::Acquire);
     RuntimeSnapshot {
         authority_state: authority_label(auth_state).into(),
         active: auth_state == AuthorityState::Armed && !tripped,

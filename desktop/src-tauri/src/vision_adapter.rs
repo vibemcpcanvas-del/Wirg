@@ -146,6 +146,7 @@ pub struct HttpWatcherGateAdapter {
     base_url: String,
     client: reqwest::blocking::Client,
     options: PredictOptions,
+    pub fail_closed_on_error: bool,
     evaluator: Box<dyn Fn(&PredictResponse) -> GateDecision + Send + Sync>,
 }
 
@@ -169,8 +170,30 @@ impl HttpWatcherGateAdapter {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client,
             options,
+            fail_closed_on_error: true,
             evaluator: Box::new(evaluator),
         })
+    }
+
+    pub fn with_fail_closed_on_error(mut self, fail_closed_on_error: bool) -> Self {
+        self.fail_closed_on_error = fail_closed_on_error;
+        self
+    }
+
+    pub fn fail_closed_on_error(&self) -> bool {
+        self.fail_closed_on_error
+    }
+
+    fn error_decision(&self, error: impl ToString) -> GateDecision {
+        if self.fail_closed_on_error {
+            GateDecision::Halt {
+                source: self.id.clone(),
+                reason: error.to_string(),
+                metadata: serde_json::json!({"fail_closed_on_error": true}),
+            }
+        } else {
+            GateDecision::Allow
+        }
     }
 
     pub fn probe_status(&self) -> Result<VisionServerStatus, GateAdapterError> {
@@ -258,12 +281,14 @@ impl SafetyGateAdapter for HttpWatcherGateAdapter {
     }
 
     fn evaluate_gate(&self) -> GateDecision {
-        let Ok(frame) = self.fetch_frame() else {
-            return GateDecision::Allow;
+        let frame = match self.fetch_frame() {
+            Ok(frame) => frame,
+            Err(error) => return self.error_decision(error),
         };
         match self.predict_frame(&frame) {
             Ok(pred) if pred.success => (self.evaluator)(&pred),
-            _ => GateDecision::Allow,
+            Ok(_) => self.error_decision("watcher inference returned success=false"),
+            Err(error) => self.error_decision(error),
         }
     }
 }
@@ -316,5 +341,31 @@ mod tests {
         let pred: PredictResponse = serde_json::from_str(pred_json).unwrap();
         assert_eq!(pred.results.len(), 1);
         assert_eq!(pred.results[0].name, "custom_event");
+    }
+
+    #[test]
+    fn http_gate_defaults_to_fail_closed_and_can_be_explicitly_open() {
+        let gate = HttpWatcherGateAdapter::new(
+            "watcher",
+            "http://127.0.0.1:1",
+            Duration::from_millis(1),
+            PredictOptions::default(),
+            |_| GateDecision::Allow,
+        )
+        .unwrap();
+        assert!(gate.fail_closed_on_error());
+        assert!(matches!(gate.evaluate_gate(), GateDecision::Halt { .. }));
+
+        let open_gate = HttpWatcherGateAdapter::new(
+            "watcher",
+            "http://127.0.0.1:1",
+            Duration::from_millis(1),
+            PredictOptions::default(),
+            |_| GateDecision::Allow,
+        )
+        .unwrap()
+        .with_fail_closed_on_error(false);
+        assert!(!open_gate.fail_closed_on_error());
+        assert_eq!(open_gate.evaluate_gate(), GateDecision::Allow);
     }
 }

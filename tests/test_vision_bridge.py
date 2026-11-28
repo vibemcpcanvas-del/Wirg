@@ -122,4 +122,29 @@ def test_http_watcher_gate_adapter_delegates_to_injected_evaluator_and_handles_o
 
     offline_gate = HttpWatcherGateAdapter(evaluator=custom_evaluator, opener=failing_opener)
     assert offline_gate.is_online() is False
-    assert offline_gate.evaluate_gate() == GateDecision(halt=False)
+    offline_decision = offline_gate.evaluate_gate()
+    assert offline_decision.halt is True
+    assert offline_decision.source == "http_watcher"
+    assert offline_decision.metadata["fail_closed_on_error"] is True
+
+    permissive_gate = HttpWatcherGateAdapter(
+        evaluator=custom_evaluator,
+        opener=failing_opener,
+        fail_closed_on_error=False,
+    )
+    assert permissive_gate.evaluate_gate() == GateDecision(halt=False)
+
+
+def test_http_watcher_inference_failure_is_fail_closed_by_default() -> None:
+    def failed_inference_opener(req, timeout=1.5):
+        if req.full_url.endswith("/api/capture/frame"):
+            return b"jpeg"
+        if req.full_url.endswith("/api/predict"):
+            return json.dumps({"success": False}).encode("utf-8")
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    adapter = HttpWatcherGateAdapter(opener=failed_inference_opener)
+    decision = adapter.evaluate_gate()
+    assert decision.halt is True
+    assert decision.source == "http_watcher"
+    assert "success=false" in decision.reason

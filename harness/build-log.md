@@ -322,3 +322,20 @@ Source of truth for observed implementation progress and verification evidence. 
 - `motor.rs`에서 `min_margin < 0.15` 임계 점프와 hard clamp 기반 변형을 제거하고 smoothstep 압력 기반 log-normal perturbation, cold-start 변동, soft reflection, dwell-flight 음의 결합을 적용했다. `human_likeness_benchmark_report`의 Fixed Macro < Uniform Random < Adaptive Mutation 순서를 유지했다.
 - `runner.rs`는 성공한 dispatch 시작 시각 사이의 실제 press-to-press 간격을 기록하고, 직전 dwell과 정렬된 telemetry로 `analyze_benchmarks`를 매 loop 평가한다. 초기 표본 부족은 상태 표시/보고만 하며 benchmark 자체로 breaker를 작동시키지 않는다.
 - 관찰된 검증: `cargo test` 종료 코드 0, lib 45개 및 E2E 5개 통과; `cargo check --no-default-features` 종료 코드 0; `python3 scripts/verify_workspace.py --strict` 종료 코드 0, `[verify_workspace] PASS (errors=0, warnings=0)`; `git diff --check` 종료 코드 0 (LF→CRLF 안내만 출력). 변경 사항은 commit/push하지 않았다.
+
+### 2026-11-29 — Code Review Fix Directive H-1/H-2/H-3/M-1/M-2/M-3
+
+- H-1: `runner.rs`의 `HookSignal::HumanInput` 처리를 `Armed` 상태 전용 바깥 가드에서 분리하고, `HumanTakeoverDebounce` 및 `HandoffCooldown`에서도 `human_input(now)`가 호출되어 debounce deadline을 재설정하도록 수정했다. 연속 입력과 cooldown 재진입 회귀 테스트를 추가했다.
+- H-2: Rust/Python `HttpWatcherGateAdapter`에 기본값 `fail_closed_on_error=true`를 적용했다. 네트워크, HTTP payload, `success=false`, 추론 실패는 Rust `GateDecision::Halt` 또는 Python `GateDecision(halt=True)`로 처리하고, 명시적인 permissive 옵션도 테스트했다. `RunnerRuntime`에 선택적 `SafetyGateAdapter`, 최신 `HubTelemetryFrame.signals` 버퍼, 갱신 API를 추가하고 run loop의 dispatch 직전에 gate를 평가했다. behavior engine 호출에는 `Some(&signals)`를 전달했다.
+- H-3: `DispatchSource::{BehaviorRule, InputRule(usize)}`를 도입해 behavior dispatch가 `input_rules[0]`의 cooldown을 갱신하지 않도록 분리했다. 다중 키 input rule은 rule별 round-robin cursor로 모든 키를 순환 선택하며, source 분리와 multi-key 선택 테스트를 추가했다.
+- M-1: `flight_sleep_ms` tail에서 남은 시간이 30ms 이하이면 고정 30ms sleep 대신 `win32_io::precise_sleep(remaining)`을 사용하도록 수정했다.
+- M-2: `RunnerRuntime.total_dispatched: AtomicUsize`를 추가하고 `commands.rs::build_snapshot`이 최근 이벤트 24개 버퍼 길이 대신 누적 카운터를 사용하도록 수정했다. 25회 누적 카운터와 24개 recent-event window를 함께 검증하는 회귀 테스트를 추가했다.
+- M-3: `desktop/src/App.tsx`의 화면을 `components/AdapterStrip.tsx`, `KeyboardReactor.tsx`, `InputQueueBar.tsx`, `RuleEditorModal.tsx`, `AssistantDrawer.tsx`로 분리했다. 비-Windows `native-io` 실행 분기는 `CrossPlatformEnigoController`로 연결했다. UI 빌드는 실제 Tauri/Win32 hook이나 OS 입력 주입 없이 수행했다.
+- `cargo test` -> exit `0`; Rust lib `52 passed`, E2E `5 passed`, doc-tests `0 passed`, `0 failed`. Cargo linker informational warning만 관찰했다.
+- `cargo check --no-default-features` -> exit `0`; `Finished dev profile`.
+- `npm run build` -> exit `0`; TypeScript compile 및 Vite production build 성공, `1581 modules transformed`, `dist/index.html` 및 JS/CSS assets 생성.
+- `python -m unittest tests/test_phase12_tauri_v2_contract.py -v` -> exit `0`; `Ran 7 tests`, `OK`.
+- `python -B -m pytest tests/ -q -p no:cacheprovider` -> exit `0`; `220 passed in 12.59s`.
+- `python3 scripts/verify_workspace.py --strict` -> exit `0`; `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit `0`; LF→CRLF working-copy 안내만 출력했다.
+- 모든 회귀 테스트는 Virtual Sandbox, 주입 가능한 adapter/opener, 또는 순수 상태 테스트 경계에서 실행했으며 live unmocked Win32 keyboard/mouse injection은 실행하지 않았다. 변경 사항은 commit/push하지 않았다.
