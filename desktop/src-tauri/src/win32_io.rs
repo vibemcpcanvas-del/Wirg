@@ -629,7 +629,7 @@ pub mod win32_native {
     pub enum HookSignal {
         ArmToggle,
         Shutdown,
-        HumanInput,
+        HumanInput(Option<u32>),
     }
 
     static HOOK_ARM_VK: AtomicU16 = AtomicU16::new(0x14); // CAPS_LOCK
@@ -650,7 +650,7 @@ pub mod win32_native {
                 } else if kb.vk_code == arm_vk {
                     Some(HookSignal::ArmToggle)
                 } else if (kb.flags & LLKHF_INJECTED) == 0 && HOOK_ACTIVE.load(Ordering::Relaxed) {
-                    Some(HookSignal::HumanInput)
+                    Some(HookSignal::HumanInput(Some(kb.vk_code)))
                 } else {
                     None
                 };
@@ -677,7 +677,7 @@ pub mod win32_native {
             {
                 if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {
                     if let Some(tx) = guard.as_ref() {
-                        let _ = tx.send(HookSignal::HumanInput);
+                        let _ = tx.send(HookSignal::HumanInput(None));
                     }
                 }
             }

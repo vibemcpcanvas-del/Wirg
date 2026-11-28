@@ -187,6 +187,7 @@ pub fn save_project(
     project_id: String,
     title: Option<String>,
     rules: Option<Vec<InputRule>>,
+    keymap_data: Option<crate::rules::KeymapConfig>,
     chat_history: Option<Vec<Value>>,
     settings: Option<ProjectSettings>,
 ) -> Result<Project, String> {
@@ -197,6 +198,9 @@ pub fn save_project(
         if !trimmed.is_empty() {
             project.meta.title = trimmed.to_string();
         }
+    }
+    if let Some(new_keymap) = keymap_data {
+        project.keymap_data = new_keymap;
     }
     if let Some(new_rules) = rules {
         project.keymap_data.input_rules = new_rules;

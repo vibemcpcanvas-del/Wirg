@@ -53,6 +53,8 @@ pub enum RuleError {
     ConflictingRuleKeys,
     #[error("active input rules conflict because minimum interval exceeds refresh interval")]
     ConflictingRuleTiming,
+    #[error("invalid behavior primitive: {0}")]
+    InvalidBehaviorPrimitive(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +148,158 @@ impl InputRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateVarDef {
+    pub name: String,
+    #[serde(default)]
+    pub initial: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolFullPolicy {
+    #[default]
+    RefreshOldest,
+    DropOldest,
+    Reject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolRetriggerPolicy {
+    #[default]
+    AddOrFullPolicy,
+    RelocateKeepExpiry,
+    ResetAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerPoolDef {
+    pub id: String,
+    pub duration_seconds: f64,
+    pub max_slots: usize,
+    #[serde(default)]
+    pub on_full: PoolFullPolicy,
+    #[serde(default)]
+    pub on_retrigger: PoolRetriggerPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactionWindowDef {
+    pub id: String,
+    pub duration_seconds: f64,
+    #[serde(default)]
+    pub cancel_keys: Vec<String>,
+    #[serde(default = "default_true")]
+    pub suppress_target_on_cancel: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleTrigger {
+    OnKey {
+        key: String,
+    },
+    OnInterval {
+        seconds: f64,
+    },
+    OnTimerExpire {
+        pool_id: String,
+    },
+    OnSignal {
+        signal: String,
+        operator: String,
+        value: f64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BehaviorGuard {
+    VarCompare {
+        var: String,
+        operator: String,
+        value: f64,
+    },
+    WindowOpen {
+        window_id: String,
+    },
+    WindowClosed {
+        window_id: String,
+    },
+    PoolActiveCount {
+        pool_id: String,
+        operator: String,
+        value: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BehaviorEffect {
+    CycleVar {
+        var: String,
+        min: i64,
+        max: i64,
+        #[serde(default = "default_step_one")]
+        step: i64,
+    },
+    SetVar {
+        var: String,
+        value: f64,
+    },
+    AddVar {
+        var: String,
+        delta: f64,
+    },
+    TriggerPool {
+        pool_id: String,
+        #[serde(default)]
+        key_by_var: Option<String>,
+    },
+    OpenWindow {
+        window_id: String,
+    },
+    CancelWindow {
+        window_id: String,
+    },
+    DispatchKeys {
+        keys: Vec<String>,
+    },
+}
+
+fn default_step_one() -> i64 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BehaviorRule {
+    pub id: String,
+    #[serde(default)]
+    pub priority: i32,
+    pub trigger: RuleTrigger,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<BehaviorGuard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<BehaviorEffect>,
+}
+
+pub fn compare_operator(op: &str, lhs: f64, rhs: f64) -> bool {
+    match op {
+        "eq" => (lhs - rhs).abs() < 1e-9,
+        "ne" => (lhs - rhs).abs() >= 1e-9,
+        "lt" => lhs < rhs,
+        "lte" => lhs <= rhs,
+        "gt" => lhs > rhs,
+        "gte" => lhs >= rhs,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeymapConfig {
     pub action_keys: BTreeMap<String, String>,
     #[serde(default = "default_noise_keys")]
@@ -158,6 +312,14 @@ pub struct KeymapConfig {
     pub tracked_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_rules: Vec<InputRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_vars: Vec<StateVarDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timer_pools: Vec<TimerPoolDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reaction_windows: Vec<ReactionWindowDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behavior_rules: Vec<BehaviorRule>,
 }
 
 fn default_noise_keys() -> Vec<String> {
@@ -202,6 +364,10 @@ impl Default for KeymapConfig {
             shutdown_key: default_shutdown_key(),
             tracked_keys: default_tracked_keys(),
             input_rules: Vec::new(),
+            state_vars: Vec::new(),
+            timer_pools: Vec::new(),
+            reaction_windows: Vec::new(),
+            behavior_rules: Vec::new(),
         }
     }
 }
@@ -269,6 +435,7 @@ impl KeymapConfig {
         }
 
         validate_rule_set_consistency(&self.input_rules)?;
+        self.normalize_and_validate_behavior_primitives()?;
         Ok(())
     }
 
@@ -342,6 +509,227 @@ impl KeymapConfig {
         for (key, refresh) in refresh_intervals {
             if min_intervals.get(&key).copied().unwrap_or(0.0) > refresh {
                 return Err(RuleError::ConflictingRuleTiming);
+            }
+        }
+        self.normalize_and_validate_behavior_primitives()?;
+        Ok(())
+    }
+
+    pub fn normalize_and_validate_behavior_primitives(&mut self) -> Result<(), RuleError> {
+        let arm_vk = key_to_vk(&self.arm_toggle_key)?;
+        let shutdown_vk = key_to_vk(&self.shutdown_key)?;
+
+        let mut var_names = BTreeSet::new();
+        for v in &mut self.state_vars {
+            v.name = v.name.trim().to_string();
+            if v.name.is_empty() || !var_names.insert(v.name.clone()) {
+                return Err(RuleError::InvalidBehaviorPrimitive(
+                    "state_vars must have non-empty unique names".into(),
+                ));
+            }
+            if !v.initial.is_finite() {
+                return Err(RuleError::NonFinite("state_var initial"));
+            }
+        }
+
+        let mut pool_ids = BTreeSet::new();
+        for p in &mut self.timer_pools {
+            p.id = p.id.trim().to_string();
+            if p.id.is_empty() || !pool_ids.insert(p.id.clone()) {
+                return Err(RuleError::InvalidBehaviorPrimitive(
+                    "timer_pools must have non-empty unique ids".into(),
+                ));
+            }
+            if !p.duration_seconds.is_finite()
+                || p.duration_seconds <= 0.0
+                || p.duration_seconds > MAX_RULE_INTERVAL_SECONDS
+            {
+                return Err(RuleError::IntervalOutOfRange("timer_pool duration_seconds"));
+            }
+            if p.max_slots == 0 {
+                return Err(RuleError::InvalidBehaviorPrimitive(
+                    "timer_pool max_slots must be >= 1".into(),
+                ));
+            }
+        }
+
+        let mut window_ids = BTreeSet::new();
+        for w in &mut self.reaction_windows {
+            w.id = w.id.trim().to_string();
+            if w.id.is_empty() || !window_ids.insert(w.id.clone()) {
+                return Err(RuleError::InvalidBehaviorPrimitive(
+                    "reaction_windows must have non-empty unique ids".into(),
+                ));
+            }
+            if !w.duration_seconds.is_finite()
+                || w.duration_seconds <= 0.0
+                || w.duration_seconds > MAX_RULE_INTERVAL_SECONDS
+            {
+                return Err(RuleError::IntervalOutOfRange(
+                    "reaction_window duration_seconds",
+                ));
+            }
+            w.cancel_keys = w
+                .cancel_keys
+                .iter()
+                .map(|k| normalize_key_name(k))
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+
+        let mut rule_ids = BTreeSet::new();
+        for rule in &mut self.behavior_rules {
+            rule.id = rule.id.trim().to_string();
+            if rule.id.is_empty() || !rule_ids.insert(rule.id.clone()) {
+                return Err(RuleError::InvalidBehaviorPrimitive(
+                    "behavior_rules must have non-empty unique ids".into(),
+                ));
+            }
+            match &mut rule.trigger {
+                RuleTrigger::OnKey { key } => {
+                    *key = normalize_key_name(key)?;
+                }
+                RuleTrigger::OnInterval { seconds } => {
+                    if !seconds.is_finite()
+                        || *seconds <= 0.0
+                        || *seconds > MAX_RULE_INTERVAL_SECONDS
+                    {
+                        return Err(RuleError::IntervalOutOfRange("behavior trigger interval"));
+                    }
+                }
+                RuleTrigger::OnTimerExpire { pool_id } => {
+                    if !pool_ids.contains(pool_id.trim()) {
+                        return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                            "unknown timer_pool in trigger: {pool_id}"
+                        )));
+                    }
+                }
+                RuleTrigger::OnSignal {
+                    signal,
+                    operator,
+                    value,
+                } => {
+                    if signal.trim().is_empty() || !value.is_finite() {
+                        return Err(RuleError::InvalidBehaviorPrimitive(
+                            "invalid signal trigger".into(),
+                        ));
+                    }
+                    if !matches!(operator.as_str(), "eq" | "ne" | "lt" | "lte" | "gt" | "gte") {
+                        return Err(RuleError::InvalidOperator);
+                    }
+                }
+            }
+            for guard in &rule.guards {
+                match guard {
+                    BehaviorGuard::VarCompare {
+                        var,
+                        operator,
+                        value,
+                    } => {
+                        if !var_names.contains(var.as_str()) {
+                            return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                                "unknown state_var in guard: {var}"
+                            )));
+                        }
+                        if !matches!(operator.as_str(), "eq" | "ne" | "lt" | "lte" | "gt" | "gte") {
+                            return Err(RuleError::InvalidOperator);
+                        }
+                        if !value.is_finite() {
+                            return Err(RuleError::NonFinite("guard value"));
+                        }
+                    }
+                    BehaviorGuard::WindowOpen { window_id }
+                    | BehaviorGuard::WindowClosed { window_id } => {
+                        if !window_ids.contains(window_id.as_str()) {
+                            return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                                "unknown reaction_window in guard: {window_id}"
+                            )));
+                        }
+                    }
+                    BehaviorGuard::PoolActiveCount {
+                        pool_id, operator, ..
+                    } => {
+                        if !pool_ids.contains(pool_id.as_str()) {
+                            return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                                "unknown timer_pool in guard: {pool_id}"
+                            )));
+                        }
+                        if !matches!(operator.as_str(), "eq" | "ne" | "lt" | "lte" | "gt" | "gte") {
+                            return Err(RuleError::InvalidOperator);
+                        }
+                    }
+                }
+            }
+            for effect in &mut rule.effects {
+                match effect {
+                    BehaviorEffect::CycleVar {
+                        var,
+                        min,
+                        max,
+                        step,
+                    } => {
+                        if !var_names.contains(var.as_str()) || min > max || *step == 0 {
+                            return Err(RuleError::InvalidBehaviorPrimitive(
+                                "invalid CycleVar effect".into(),
+                            ));
+                        }
+                    }
+                    BehaviorEffect::SetVar { var, value } => {
+                        if !var_names.contains(var.as_str()) || !value.is_finite() {
+                            return Err(RuleError::InvalidBehaviorPrimitive(
+                                "invalid SetVar effect".into(),
+                            ));
+                        }
+                    }
+                    BehaviorEffect::AddVar { var, delta } => {
+                        if !var_names.contains(var.as_str()) || !delta.is_finite() {
+                            return Err(RuleError::InvalidBehaviorPrimitive(
+                                "invalid AddVar effect".into(),
+                            ));
+                        }
+                    }
+                    BehaviorEffect::TriggerPool {
+                        pool_id,
+                        key_by_var,
+                    } => {
+                        if !pool_ids.contains(pool_id.as_str()) {
+                            return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                                "unknown timer_pool in effect: {pool_id}"
+                            )));
+                        }
+                        if let Some(v) = key_by_var {
+                            if !var_names.contains(v.as_str()) {
+                                return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                                    "unknown key_by_var in TriggerPool: {v}"
+                                )));
+                            }
+                        }
+                    }
+                    BehaviorEffect::OpenWindow { window_id }
+                    | BehaviorEffect::CancelWindow { window_id } => {
+                        if !window_ids.contains(window_id.as_str()) {
+                            return Err(RuleError::InvalidBehaviorPrimitive(format!(
+                                "unknown reaction_window in effect: {window_id}"
+                            )));
+                        }
+                    }
+                    BehaviorEffect::DispatchKeys { keys } => {
+                        if keys.is_empty() {
+                            return Err(RuleError::InvalidBehaviorPrimitive(
+                                "DispatchKeys must not be empty".into(),
+                            ));
+                        }
+                        let mut norm = Vec::with_capacity(keys.len());
+                        for k in keys.iter() {
+                            let canonical = normalize_key_name(k)?;
+                            let vk = key_to_vk(&canonical)?;
+                            if vk == arm_vk || vk == shutdown_vk {
+                                return Err(RuleError::ControlHotkeyOverlap);
+                            }
+                            norm.push(canonical);
+                        }
+                        *keys = norm;
+                    }
+                }
             }
         }
         Ok(())
@@ -518,6 +906,35 @@ pub fn key_to_vk(raw: &str) -> Result<u16, RuleError> {
         }
     }
     Err(RuleError::UnsupportedKey(raw.to_string()))
+}
+
+pub fn vk_to_key_name(vk: u16) -> Option<String> {
+    match vk {
+        0x20 => Some("SPACE".into()),
+        0x0D => Some("ENTER".into()),
+        0x1B => Some("ESC".into()),
+        0x09 => Some("TAB".into()),
+        0x10 => Some("SHIFT".into()),
+        0x11 => Some("CTRL".into()),
+        0x12 => Some("ALT".into()),
+        0x08 => Some("BACKSPACE".into()),
+        0x2E => Some("DELETE".into()),
+        0x24 => Some("HOME".into()),
+        0x23 => Some("END".into()),
+        0x21 => Some("PAGE_UP".into()),
+        0x22 => Some("PAGE_DOWN".into()),
+        0x2D => Some("INSERT".into()),
+        0x26 => Some("UP".into()),
+        0x28 => Some("DOWN".into()),
+        0x25 => Some("LEFT".into()),
+        0x27 => Some("RIGHT".into()),
+        0x14 => Some("CAPS_LOCK".into()),
+        0x13 => Some("PAUSE".into()),
+        0x41..=0x5A => Some(((vk as u8 as char).to_ascii_lowercase()).to_string()),
+        0x30..=0x39 => Some((vk as u8 as char).to_string()),
+        0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
+        _ => None,
+    }
 }
 
 fn special_key_vk(name: &str) -> Option<u16> {

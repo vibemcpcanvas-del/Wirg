@@ -2,7 +2,10 @@
 //! workspace api-key fallback, model selection, string-safe JSON extraction,
 //! multi-rule offline parser, and pre-preview validation.
 
-use crate::rules::{normalize_key_name, InputRule, KeymapConfig};
+use crate::rules::{
+    normalize_key_name, BehaviorEffect, BehaviorGuard, BehaviorRule, InputRule, KeymapConfig,
+    PoolFullPolicy, PoolRetriggerPolicy, ReactionWindowDef, RuleTrigger, StateVarDef, TimerPoolDef,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -11,11 +14,8 @@ use thiserror::Error;
 
 pub const DEFAULT_BASE_URL: &str = "https://coarena.ai/api/v1";
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
-pub const SUPPORTED_MODELS: &[&str] = &[
-    "gpt-6-luna",
-    "gemini-3-8-flash",
-    "deepseek-v4-1-flash-1017",
-];
+pub const SUPPORTED_MODELS: &[&str] =
+    &["gpt-6-luna", "gemini-3-8-flash", "deepseek-v4-1-flash-1017"];
 
 const KEYRING_SERVICE: &str = "adaptive-runner-desktop";
 const KEYRING_USER: &str = "coarena-api-key";
@@ -36,6 +36,14 @@ pub enum AssistantError {
 pub struct AssistantProposal {
     pub explanation: String,
     pub proposed_rules: Vec<InputRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_state_vars: Vec<StateVarDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_timer_pools: Vec<TimerPoolDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_reaction_windows: Vec<ReactionWindowDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_behavior_rules: Vec<BehaviorRule>,
     pub used_remote_llm: bool,
     pub model_used: String,
 }
@@ -54,6 +62,14 @@ struct RawAssistantPayload {
     explanation: String,
     #[serde(default)]
     proposed_rules: Vec<InputRule>,
+    #[serde(default)]
+    proposed_state_vars: Vec<StateVarDef>,
+    #[serde(default)]
+    proposed_timer_pools: Vec<TimerPoolDef>,
+    #[serde(default)]
+    proposed_reaction_windows: Vec<ReactionWindowDef>,
+    #[serde(default)]
+    proposed_behavior_rules: Vec<BehaviorRule>,
 }
 
 pub fn save_api_key(api_key: &str) -> Result<(), AssistantError> {
@@ -176,12 +192,28 @@ pub fn parse_and_validate_response_with_model(
     }
     candidate.input_rules.extend(normalized_rules.clone());
     candidate
+        .state_vars
+        .extend(parsed.proposed_state_vars.clone());
+    candidate
+        .timer_pools
+        .extend(parsed.proposed_timer_pools.clone());
+    candidate
+        .reaction_windows
+        .extend(parsed.proposed_reaction_windows.clone());
+    candidate
+        .behavior_rules
+        .extend(parsed.proposed_behavior_rules.clone());
+    candidate
         .normalize_and_validate_studio_lanes()
         .map_err(|e| AssistantError::Validation(e.to_string()))?;
 
     Ok(AssistantProposal {
         explanation: parsed.explanation,
         proposed_rules: normalized_rules,
+        proposed_state_vars: parsed.proposed_state_vars,
+        proposed_timer_pools: parsed.proposed_timer_pools,
+        proposed_reaction_windows: parsed.proposed_reaction_windows,
+        proposed_behavior_rules: parsed.proposed_behavior_rules,
         used_remote_llm,
         model_used: model_used.to_string(),
     })
@@ -192,10 +224,15 @@ fn detect_key_in_clause(clause: &str) -> Option<String> {
     if clause.contains("스페이스") || lower.contains("space") {
         return Some("SPACE".into());
     }
-    if clause.contains("위쪽") || clause.contains("방향키 위") || clause.contains("위키") || lower.contains("up") {
+    if clause.contains("위쪽")
+        || clause.contains("방향키 위")
+        || clause.contains("위키")
+        || lower.contains("up")
+    {
         return Some("UP".into());
     }
-    if clause.contains("아래쪽") || clause.contains("방향키 아래") || lower.contains("down") {
+    if clause.contains("아래쪽") || clause.contains("방향키 아래") || lower.contains("down")
+    {
         return Some("DOWN".into());
     }
     if clause.contains("왼쪽") || lower.contains("left") {
@@ -239,33 +276,141 @@ pub fn propose_rules_offline(
 
     let mut rules = Vec::new();
     let mut parts = Vec::new();
+    let mut state_vars = Vec::new();
+    let mut timer_pools = Vec::new();
+    let mut reaction_windows = Vec::new();
+    let mut behavior_rules = Vec::new();
     let mut candidate = active_keymap.clone();
 
-    for clause in targets {
-        let raw_key = detect_key_in_clause(clause).unwrap_or_else(|| "d".into());
-        let key = normalize_key_name(&raw_key)
-            .map_err(|e| AssistantError::Validation(e.to_string()))?;
-        let refresh = extract_number_before(clause, "초마다")
-            .or_else(|| extract_number_before(clause, "초 마다"))
-            .or_else(|| extract_number_before(clause, "초"));
-        let min_interval = extract_number_after(clause, "최소").unwrap_or(0.5);
-        let safe_min = match refresh {
-            Some(r) if r < min_interval => r,
-            _ => min_interval,
-        };
-        let rule = InputRule {
-            keys: vec![key.clone()],
-            conditions: vec![],
-            minimum_interval_seconds: safe_min,
-            refresh_interval_seconds: refresh,
-        };
-        candidate.input_rules.push(rule.clone());
-        if let Some(r) = refresh {
-            parts.push(format!("{} ({}초마다)", key.to_uppercase(), r));
-        } else {
-            parts.push(format!("{} (최소 {}초)", key.to_uppercase(), safe_min));
+    let has_cycle = prompt.contains("순환") || prompt.contains("1-2-3");
+    let has_pool =
+        prompt.contains("동시에") || prompt.contains("가장 처음") || prompt.contains("오래된");
+    let has_breather =
+        prompt.contains("숨돌리기") || prompt.contains("방지") || prompt.contains("취소");
+    let has_relocate = prompt.contains("옮") || prompt.contains("이전") || prompt.contains("유지");
+
+    if has_cycle || has_pool || has_breather || has_relocate {
+        state_vars.push(StateVarDef {
+            name: "pos".into(),
+            initial: 1.0,
+        });
+        if has_cycle {
+            behavior_rules.push(BehaviorRule {
+                id: "offline_cycle_pos".into(),
+                priority: 10,
+                trigger: RuleTrigger::OnKey { key: "UP".into() },
+                guards: vec![],
+                effects: vec![BehaviorEffect::CycleVar {
+                    var: "pos".into(),
+                    min: 1,
+                    max: 3,
+                    step: 1,
+                }],
+            });
+            parts.push("UP 위치 순환(1→2→3)".to_string());
         }
-        rules.push(rule);
+        if has_breather {
+            let win_sec = extract_number_before(prompt, "초").unwrap_or(5.0).min(60.0);
+            reaction_windows.push(ReactionWindowDef {
+                id: "breather".into(),
+                duration_seconds: win_sec,
+                cancel_keys: vec!["a".into(), "d".into()],
+                suppress_target_on_cancel: true,
+            });
+            for ck in ["a", "d"] {
+                behavior_rules.push(BehaviorRule {
+                    id: format!("offline_cancel_breather_{ck}"),
+                    priority: 100,
+                    trigger: RuleTrigger::OnKey { key: ck.into() },
+                    guards: vec![BehaviorGuard::WindowOpen {
+                        window_id: "breather".into(),
+                    }],
+                    effects: vec![BehaviorEffect::CancelWindow {
+                        window_id: "breather".into(),
+                    }],
+                });
+            }
+            parts.push(format!("반응창({win_sec}초 A/D 우선 취소)"));
+        }
+        if has_pool {
+            let dur = extract_number_before(prompt, "초 타이머").unwrap_or(30.0);
+            timer_pools.push(TimerPoolDef {
+                id: "slot_pool".into(),
+                duration_seconds: dur,
+                max_slots: 3,
+                on_full: PoolFullPolicy::RefreshOldest,
+                on_retrigger: PoolRetriggerPolicy::AddOrFullPolicy,
+            });
+            let mut guards = Vec::new();
+            if has_breather {
+                guards.push(BehaviorGuard::WindowClosed {
+                    window_id: "breather".into(),
+                });
+            }
+            behavior_rules.push(BehaviorRule {
+                id: "offline_pool_d".into(),
+                priority: 10,
+                trigger: RuleTrigger::OnKey { key: "d".into() },
+                guards,
+                effects: vec![BehaviorEffect::TriggerPool {
+                    pool_id: "slot_pool".into(),
+                    key_by_var: Some("pos".into()),
+                }],
+            });
+            parts.push(format!("D 3슬롯 풀({dur}초, 최선입 갱신)"));
+        }
+        if has_relocate {
+            let dur = if prompt.contains("1분") { 60.0 } else { 60.0 };
+            timer_pools.push(TimerPoolDef {
+                id: "relocate_pool".into(),
+                duration_seconds: dur,
+                max_slots: 1,
+                on_full: PoolFullPolicy::RefreshOldest,
+                on_retrigger: PoolRetriggerPolicy::RelocateKeepExpiry,
+            });
+            behavior_rules.push(BehaviorRule {
+                id: "offline_relocate_2".into(),
+                priority: 10,
+                trigger: RuleTrigger::OnKey { key: "2".into() },
+                guards: vec![],
+                effects: vec![BehaviorEffect::TriggerPool {
+                    pool_id: "relocate_pool".into(),
+                    key_by_var: Some("pos".into()),
+                }],
+            });
+            parts.push(format!("2키 위치이전 타이머({dur}초 만료유지)"));
+        }
+        candidate.state_vars.extend(state_vars.clone());
+        candidate.timer_pools.extend(timer_pools.clone());
+        candidate.reaction_windows.extend(reaction_windows.clone());
+        candidate.behavior_rules.extend(behavior_rules.clone());
+    } else {
+        for clause in targets {
+            let raw_key = detect_key_in_clause(clause).unwrap_or_else(|| "d".into());
+            let key = normalize_key_name(&raw_key)
+                .map_err(|e| AssistantError::Validation(e.to_string()))?;
+            let refresh = extract_number_before(clause, "초마다")
+                .or_else(|| extract_number_before(clause, "초 마다"))
+                .or_else(|| extract_number_before(clause, "초"));
+            let min_interval = extract_number_after(clause, "최소").unwrap_or(0.5);
+            let safe_min = match refresh {
+                Some(r) if r < min_interval => r,
+                _ => min_interval,
+            };
+            let rule = InputRule {
+                keys: vec![key.clone()],
+                conditions: vec![],
+                minimum_interval_seconds: safe_min,
+                refresh_interval_seconds: refresh,
+            };
+            candidate.input_rules.push(rule.clone());
+            if let Some(r) = refresh {
+                parts.push(format!("{} ({}초마다)", key.to_uppercase(), r));
+            } else {
+                parts.push(format!("{} (최소 {}초)", key.to_uppercase(), safe_min));
+            }
+            rules.push(rule);
+        }
     }
 
     candidate
@@ -273,14 +418,18 @@ pub fn propose_rules_offline(
         .map_err(|e| AssistantError::Validation(e.to_string()))?;
 
     let explanation = format!(
-        "오프라인 파서로 {}개 규칙을 준비했습니다: {}",
-        rules.len(),
+        "오프라인 파서로 {}개 항목을 준비했습니다: {}",
+        rules.len() + behavior_rules.len(),
         parts.join(", ")
     );
 
     Ok(AssistantProposal {
         explanation,
         proposed_rules: rules,
+        proposed_state_vars: state_vars,
+        proposed_timer_pools: timer_pools,
+        proposed_reaction_windows: reaction_windows,
+        proposed_behavior_rules: behavior_rules,
         used_remote_llm: false,
         model_used: "offline-parser".to_string(),
     })
@@ -317,15 +466,17 @@ pub fn propose_rules_with_options(
         .collect();
 
     let system_prompt = format!(
-        "You are the Adaptive Runner rule assistant. Understand the user's game automation GOAL and convert it into one or more InputRule items.\n\
+        "You are the Adaptive Runner rule assistant. Convert the user's game automation GOAL into composable rules.\n\
         Available keys: {:?}\n\
         Existing active rules: {}\n\
-        Rules schema: InputRule = {{\"keys\": [\"KEY\"], \"conditions\": [{{\"state_index\": 0, \"operator\": \"gte\", \"value\": 0.5}}], \"minimum_interval_seconds\": 0.5, \"refresh_interval_seconds\": 19.0}}\n\
-        Guidance:\n\
-        - Interpret Korean intent accurately: \"위쪽 방향키\"=\"UP\", \"D키\"=\"d\", \"스페이스\"=\"SPACE\".\n\
-        - Numbers like \"3개 지점\" or \"1번씩\" mean count/goal, NOT key names.\n\
-        - Timing like \"20초 후 만료\" -> set refresh_interval_seconds slightly earlier (e.g. 19.0) with minimum_interval_seconds >= 0.5.\n\
-        - Return ONLY valid JSON with keys `explanation` (Korean, 1-3 sentences) and `proposed_rules` (non-empty array of InputRule objects). Do NOT wrap in prose.",
+        You have TWO compatible output layers (use BOTH or EITHER as needed — NEVER ask for custom node types or claim something cannot be expressed):\n\
+        1. Simple periodic rules: `proposed_rules` = [{{\"keys\": [\"KEY\"], \"conditions\": [{{\"state_index\": 0, \"operator\": \"gte\", \"value\": 0.5}}], \"minimum_interval_seconds\": 0.5, \"refresh_interval_seconds\": 19.0}}]\n\
+        2. Composable stateful primitives (for cycles, multi-slot timers, relocation, or cancel gates):\n\
+           - `proposed_state_vars`: [{{\"name\": \"pos\", \"initial\": 1}}]\n\
+           - `proposed_timer_pools`: [{{\"id\": \"pool_id\", \"duration_seconds\": 30.0, \"max_slots\": 3, \"on_full\": \"refresh_oldest|drop_oldest|reject\", \"on_retrigger\": \"add_or_full_policy|relocate_keep_expiry|reset_all\"}}]\n\
+           - `proposed_reaction_windows`: [{{\"id\": \"win_id\", \"duration_seconds\": 5.0, \"cancel_keys\": [\"a\", \"d\"], \"suppress_target_on_cancel\": true}}]\n\
+           - `proposed_behavior_rules`: [{{\"id\": \"rule_id\", \"priority\": 10, \"trigger\": {{\"kind\": \"on_key\", \"key\": \"UP\"}} | {{\"kind\": \"on_interval\", \"seconds\": 10.0}} | {{\"kind\": \"on_timer_expire\", \"pool_id\": \"...\"}}, \"guards\": [{{\"kind\": \"window_closed\", \"window_id\": \"...\"}} | {{\"kind\": \"window_open\", \"window_id\": \"...\"}} | {{\"kind\": \"var_compare\", \"var\": \"pos\", \"operator\": \"eq\", \"value\": 1}}], \"effects\": [{{\"kind\": \"cycle_var\", \"var\": \"pos\", \"min\": 1, \"max\": 3, \"step\": 1}} | {{\"kind\": \"trigger_pool\", \"pool_id\": \"...\", \"key_by_var\": \"pos\"}} | {{\"kind\": \"cancel_window\", \"window_id\": \"...\"}} | {{\"kind\": \"dispatch_keys\", \"keys\": [\"d\"]}}]}}]\n\
+        Return ONLY valid JSON with `explanation` (Korean, 1-3 sentences), `proposed_rules` (array), and any needed `proposed_state_vars`, `proposed_timer_pools`, `proposed_reaction_windows`, `proposed_behavior_rules`.",
         available_keys,
         serde_json::to_string(&active_keymap.input_rules).unwrap_or_else(|_| "[]".into()),
     );
@@ -384,7 +535,10 @@ fn extract_number_before(text: &str, marker: &str) -> Option<f64> {
         .chars()
         .rev()
         .collect();
-    num_str.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+    num_str
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn extract_number_after(text: &str, marker: &str) -> Option<f64> {
@@ -394,7 +548,10 @@ fn extract_number_after(text: &str, marker: &str) -> Option<f64> {
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    num_str.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    num_str
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 #[cfg(test)]
@@ -410,7 +567,10 @@ mod tests {
         let proposal = parse_and_validate_response(raw, &km, true).unwrap();
         assert_eq!(proposal.proposed_rules.len(), 1);
         assert_eq!(proposal.proposed_rules[0].keys, vec!["d"]);
-        assert_eq!(proposal.proposed_rules[0].refresh_interval_seconds, Some(15.0));
+        assert_eq!(
+            proposal.proposed_rules[0].refresh_interval_seconds,
+            Some(15.0)
+        );
     }
 
     #[test]
@@ -420,8 +580,25 @@ mod tests {
         assert!(!proposal.used_remote_llm);
         assert_eq!(proposal.proposed_rules.len(), 2);
         assert_eq!(proposal.proposed_rules[0].keys, vec!["d"]);
-        assert_eq!(proposal.proposed_rules[0].refresh_interval_seconds, Some(19.0));
+        assert_eq!(
+            proposal.proposed_rules[0].refresh_interval_seconds,
+            Some(19.0)
+        );
         assert_eq!(proposal.proposed_rules[1].keys, vec!["SPACE"]);
-        assert_eq!(proposal.proposed_rules[1].refresh_interval_seconds, Some(3.0));
+        assert_eq!(
+            proposal.proposed_rules[1].refresh_interval_seconds,
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn offline_parser_compiles_stateful_cycle_pool_breather_and_relocate() {
+        let km = KeymapConfig::default();
+        let prompt = "방향키 위키로 1-2-3 순환 이동, D키로 동시에 3개 30초 타이머 작동하며 가장 처음 타이머 갱신, 숨돌리기 5초 내 A/D로 방지, 2키로 1분 타이머 이전 유지";
+        let proposal = propose_rules_offline(prompt, &km).unwrap();
+        assert_eq!(proposal.proposed_state_vars.len(), 1);
+        assert_eq!(proposal.proposed_timer_pools.len(), 2);
+        assert_eq!(proposal.proposed_reaction_windows.len(), 1);
+        assert!(proposal.proposed_behavior_rules.len() >= 5);
     }
 }

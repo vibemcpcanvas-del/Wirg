@@ -14,6 +14,55 @@ export interface InputRule {
   refresh_interval_seconds?: number | null;
 }
 
+export interface StateVarDef {
+  name: string;
+  initial: number;
+}
+
+export interface TimerPoolDef {
+  id: string;
+  duration_seconds: number;
+  max_slots: number;
+  on_full?: "refresh_oldest" | "drop_oldest" | "reject";
+  on_retrigger?: "add_or_full_policy" | "relocate_keep_expiry" | "reset_all";
+}
+
+export interface ReactionWindowDef {
+  id: string;
+  duration_seconds: number;
+  cancel_keys: string[];
+  suppress_target_on_cancel?: boolean;
+}
+
+export type RuleTrigger =
+  | { kind: "on_key"; key: string }
+  | { kind: "on_interval"; seconds: number }
+  | { kind: "on_timer_expire"; pool_id: string }
+  | { kind: "on_signal"; signal: string; operator: string; value: number };
+
+export type BehaviorGuard =
+  | { kind: "var_compare"; var: string; operator: string; value: number }
+  | { kind: "window_open"; window_id: string }
+  | { kind: "window_closed"; window_id: string }
+  | { kind: "pool_active_count"; pool_id: string; operator: string; value: number };
+
+export type BehaviorEffect =
+  | { kind: "cycle_var"; var: string; min: number; max: number; step?: number }
+  | { kind: "set_var"; var: string; value: number }
+  | { kind: "add_var"; var: string; delta: number }
+  | { kind: "trigger_pool"; pool_id: string; key_by_var?: string | null }
+  | { kind: "open_window"; window_id: string }
+  | { kind: "cancel_window"; window_id: string }
+  | { kind: "dispatch_keys"; keys: string[] };
+
+export interface BehaviorRule {
+  id: string;
+  priority?: number;
+  trigger: RuleTrigger;
+  guards?: BehaviorGuard[];
+  effects?: BehaviorEffect[];
+}
+
 export interface KeymapConfig {
   action_keys: Record<string, string>;
   noise_keys: string[];
@@ -21,6 +70,10 @@ export interface KeymapConfig {
   shutdown_key: string;
   tracked_keys: string[];
   input_rules: InputRule[];
+  state_vars?: StateVarDef[];
+  timer_pools?: TimerPoolDef[];
+  reaction_windows?: ReactionWindowDef[];
+  behavior_rules?: BehaviorRule[];
 }
 
 export interface ProjectMeta {
@@ -90,6 +143,10 @@ export interface RuntimeSnapshot {
 export interface AssistantProposal {
   explanation: string;
   proposed_rules: InputRule[];
+  proposed_state_vars?: StateVarDef[];
+  proposed_timer_pools?: TimerPoolDef[];
+  proposed_reaction_windows?: ReactionWindowDef[];
+  proposed_behavior_rules?: BehaviorRule[];
   used_remote_llm: boolean;
   model_used: string;
 }
@@ -248,6 +305,7 @@ export async function saveProject(params: {
   projectId: string;
   title?: string;
   rules?: InputRule[];
+  keymapData?: KeymapConfig;
   chatHistory?: Record<string, unknown>[];
   settings?: ProjectSettings;
 }): Promise<Project> {
@@ -255,6 +313,7 @@ export async function saveProject(params: {
     const target =
       FALLBACK_PROJECTS.find((p) => p.meta.project_id === params.projectId) ?? FALLBACK_PROJECTS[0];
     if (params.title) target.meta.title = params.title;
+    if (params.keymapData) target.keymap_data = { ...params.keymapData };
     if (params.rules) target.keymap_data = { ...target.keymap_data, input_rules: params.rules };
     if (params.chatHistory) target.chat_history = [...params.chatHistory];
     if (params.settings) target.settings = { ...params.settings };
@@ -264,6 +323,7 @@ export async function saveProject(params: {
     projectId: params.projectId,
     title: params.title,
     rules: params.rules,
+    keymapData: params.keymapData,
     chatHistory: params.chatHistory,
     settings: params.settings,
   });

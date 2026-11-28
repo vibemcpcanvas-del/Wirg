@@ -3,17 +3,21 @@
 //! Win32/native-io physical key dispatch, and real-time UI event emission.
 
 use crate::authority::{AuthorityState, ControlAuthority};
-use crate::integrity::{CircuitBreaker, IntegrityCritic, IntegrityTelemetry};
-use crate::motor::HumanMotorEngine;
-use crate::rules::{key_to_vk, InputRule, KeymapConfig, STATE_DIM};
+use crate::integrity::{BenchmarkReport, CircuitBreaker, IntegrityCritic, IntegrityTelemetry};
+use crate::motor::{qwerty_distance, HumanMotorEngine};
+use crate::rules::{
+    compare_operator, key_to_vk, normalize_key_name, vk_to_key_name, BehaviorEffect, BehaviorGuard,
+    BehaviorRule, InputRule, KeymapConfig, PoolFullPolicy, PoolRetriggerPolicy, RuleTrigger,
+    STATE_DIM,
+};
+#[cfg(not(target_os = "windows"))]
+use crate::win32_io::SensorAdapter;
 use crate::win32_io::{
     ActionKind, AuthorizedWindowController, ControllerAdapter, IoError, KinematicAction,
     VirtualSandboxAdapter,
 };
-#[cfg(not(target_os = "windows"))]
-use crate::win32_io::SensorAdapter;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -61,6 +65,324 @@ impl Default for TargetSelection {
 pub type DispatchObserver = Arc<dyn Fn(&ExecutedKeyEvent) + Send + Sync>;
 pub type StateObserver = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimerSlot {
+    pub slot_key: String,
+    pub started_at: Duration,
+    pub expires_at: Duration,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BehaviorStepOutput {
+    pub fired_rule_ids: Vec<String>,
+    pub dispatched_keys: Vec<String>,
+    pub suppressed_by_window: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct BehaviorEngine {
+    pub vars: BTreeMap<String, f64>,
+    pub pools: BTreeMap<String, Vec<TimerSlot>>,
+    pub open_windows: BTreeMap<String, Duration>,
+    last_interval_fire: BTreeMap<String, Duration>,
+}
+
+impl BehaviorEngine {
+    pub fn sync_keymap(&mut self, km: &KeymapConfig) {
+        for var in &km.state_vars {
+            self.vars.entry(var.name.clone()).or_insert(var.initial);
+        }
+        for pool in &km.timer_pools {
+            self.pools.entry(pool.id.clone()).or_default();
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        km: &KeymapConfig,
+        now: Duration,
+        incoming_key: Option<&str>,
+        signals: Option<&BTreeMap<String, f64>>,
+    ) -> BehaviorStepOutput {
+        self.sync_keymap(km);
+        let mut out = BehaviorStepOutput::default();
+
+        // 1. Prune expired reaction windows.
+        self.open_windows.retain(|_, exp| *exp > now);
+
+        // 2. Prune expired timer slots and track pools that expired this tick.
+        let mut expired_pools = BTreeSet::new();
+        for (pool_id, slots) in &mut self.pools {
+            let before = slots.len();
+            slots.retain(|s| s.expires_at > now);
+            if slots.len() < before {
+                expired_pools.insert(pool_id.clone());
+            }
+        }
+
+        let normalized_in = incoming_key.and_then(|k| normalize_key_name(k).ok());
+        let mut consumed_key = false;
+
+        // 3. Evaluate behavior rules ordered by descending priority (stable).
+        let mut ordered: Vec<&BehaviorRule> = km.behavior_rules.iter().collect();
+        ordered.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        for rule in ordered {
+            if consumed_key && matches!(rule.trigger, RuleTrigger::OnKey { .. }) {
+                continue;
+            }
+            if !self.trigger_matches(
+                &rule.trigger,
+                &rule.id,
+                now,
+                normalized_in.as_deref(),
+                &expired_pools,
+                signals,
+            ) {
+                continue;
+            }
+            if !self.guards_match(&rule.guards, now) {
+                continue;
+            }
+
+            out.fired_rule_ids.push(rule.id.clone());
+            if let RuleTrigger::OnInterval { .. } = rule.trigger {
+                self.last_interval_fire.insert(rule.id.clone(), now);
+            }
+
+            for effect in &rule.effects {
+                match effect {
+                    BehaviorEffect::CycleVar {
+                        var,
+                        min,
+                        max,
+                        step,
+                    } => {
+                        let cur = self.vars.get(var).copied().unwrap_or(*min as f64).round() as i64;
+                        let span = (max - min) + 1;
+                        let next = if span <= 0 {
+                            *min
+                        } else {
+                            let offset = (cur - min + step).rem_euclid(span);
+                            min + offset
+                        };
+                        self.vars.insert(var.clone(), next as f64);
+                    }
+                    BehaviorEffect::SetVar { var, value } => {
+                        self.vars.insert(var.clone(), *value);
+                    }
+                    BehaviorEffect::AddVar { var, delta } => {
+                        let cur = self.vars.get(var).copied().unwrap_or(0.0);
+                        self.vars.insert(var.clone(), cur + delta);
+                    }
+                    BehaviorEffect::TriggerPool {
+                        pool_id,
+                        key_by_var,
+                    } => {
+                        self.apply_trigger_pool(km, pool_id, key_by_var.as_deref(), now);
+                    }
+                    BehaviorEffect::OpenWindow { window_id } => {
+                        if let Some(def) = km.reaction_windows.iter().find(|w| w.id == *window_id) {
+                            let dur = Duration::from_secs_f64(def.duration_seconds);
+                            self.open_windows.insert(window_id.clone(), now + dur);
+                        }
+                    }
+                    BehaviorEffect::CancelWindow { window_id } => {
+                        if self.open_windows.remove(window_id).is_some() {
+                            out.suppressed_by_window = true;
+                            if let Some(def) =
+                                km.reaction_windows.iter().find(|w| w.id == *window_id)
+                            {
+                                if def.suppress_target_on_cancel {
+                                    consumed_key = true;
+                                }
+                            }
+                        }
+                    }
+                    BehaviorEffect::DispatchKeys { keys } => {
+                        out.dispatched_keys.extend(keys.iter().cloned());
+                    }
+                }
+            }
+        }
+
+        // 4. Fallback: if any open reaction window matches incoming_key directly via cancel_keys
+        //    without an explicit cancel BehaviorRule, close it and mark suppressed.
+        if !consumed_key {
+            if let Some(ref key) = normalized_in {
+                let mut to_close = Vec::new();
+                for w in &km.reaction_windows {
+                    if self.open_windows.contains_key(&w.id)
+                        && w.cancel_keys.iter().any(|ck| ck == key)
+                    {
+                        to_close.push((w.id.clone(), w.suppress_target_on_cancel));
+                    }
+                }
+                for (wid, suppress) in to_close {
+                    self.open_windows.remove(&wid);
+                    if suppress {
+                        out.suppressed_by_window = true;
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn trigger_matches(
+        &self,
+        trigger: &RuleTrigger,
+        rule_id: &str,
+        now: Duration,
+        incoming_key: Option<&str>,
+        expired_pools: &BTreeSet<String>,
+        signals: Option<&BTreeMap<String, f64>>,
+    ) -> bool {
+        match trigger {
+            RuleTrigger::OnKey { key } => incoming_key == Some(key.as_str()),
+            RuleTrigger::OnInterval { seconds } => {
+                let elapsed = self
+                    .last_interval_fire
+                    .get(rule_id)
+                    .map(|prev| now.saturating_sub(*prev).as_secs_f64())
+                    .unwrap_or(f64::INFINITY);
+                elapsed >= *seconds
+            }
+            RuleTrigger::OnTimerExpire { pool_id } => expired_pools.contains(pool_id),
+            RuleTrigger::OnSignal {
+                signal,
+                operator,
+                value,
+            } => signals
+                .and_then(|s| s.get(signal))
+                .map(|v| compare_operator(operator, *v, *value))
+                .unwrap_or(false),
+        }
+    }
+
+    fn guards_match(&self, guards: &[BehaviorGuard], now: Duration) -> bool {
+        for guard in guards {
+            let ok = match guard {
+                BehaviorGuard::VarCompare {
+                    var,
+                    operator,
+                    value,
+                } => {
+                    let cur = self.vars.get(var).copied().unwrap_or(0.0);
+                    compare_operator(operator, cur, *value)
+                }
+                BehaviorGuard::WindowOpen { window_id } => self
+                    .open_windows
+                    .get(window_id)
+                    .map(|exp| *exp > now)
+                    .unwrap_or(false),
+                BehaviorGuard::WindowClosed { window_id } => !self
+                    .open_windows
+                    .get(window_id)
+                    .map(|exp| *exp > now)
+                    .unwrap_or(false),
+                BehaviorGuard::PoolActiveCount {
+                    pool_id,
+                    operator,
+                    value,
+                } => {
+                    let count = self.pools.get(pool_id).map(|s| s.len()).unwrap_or(0) as f64;
+                    compare_operator(operator, count, *value as f64)
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn apply_trigger_pool(
+        &mut self,
+        km: &KeymapConfig,
+        pool_id: &str,
+        key_by_var: Option<&str>,
+        now: Duration,
+    ) {
+        let Some(def) = km.timer_pools.iter().find(|p| p.id == pool_id) else {
+            return;
+        };
+        let dur = Duration::from_secs_f64(def.duration_seconds);
+        let slot_key = match key_by_var {
+            Some(var) => {
+                let v = self.vars.get(var).copied().unwrap_or(0.0);
+                if (v - v.round()).abs() < 1e-9 {
+                    format!("{}", v.round() as i64)
+                } else {
+                    format!("{v}")
+                }
+            }
+            None => "default".to_string(),
+        };
+
+        let slots = self.pools.entry(pool_id.to_string()).or_default();
+        match def.on_retrigger {
+            PoolRetriggerPolicy::RelocateKeepExpiry => {
+                if let Some(first) = slots.first_mut() {
+                    // Keep original expiry timestamp while moving placement to current position.
+                    first.slot_key = slot_key;
+                } else {
+                    slots.push(TimerSlot {
+                        slot_key,
+                        started_at: now,
+                        expires_at: now + dur,
+                    });
+                }
+            }
+            PoolRetriggerPolicy::ResetAll => {
+                slots.clear();
+                slots.push(TimerSlot {
+                    slot_key,
+                    started_at: now,
+                    expires_at: now + dur,
+                });
+            }
+            PoolRetriggerPolicy::AddOrFullPolicy => {
+                if slots.len() < def.max_slots {
+                    slots.push(TimerSlot {
+                        slot_key,
+                        started_at: now,
+                        expires_at: now + dur,
+                    });
+                } else {
+                    match def.on_full {
+                        PoolFullPolicy::RefreshOldest => {
+                            if let Some((idx, _)) =
+                                slots.iter().enumerate().min_by_key(|(_, s)| s.started_at)
+                            {
+                                slots[idx] = TimerSlot {
+                                    slot_key,
+                                    started_at: now,
+                                    expires_at: now + dur,
+                                };
+                            }
+                        }
+                        PoolFullPolicy::DropOldest => {
+                            if let Some((idx, _)) =
+                                slots.iter().enumerate().min_by_key(|(_, s)| s.started_at)
+                            {
+                                slots.remove(idx);
+                            }
+                            slots.push(TimerSlot {
+                                slot_key,
+                                started_at: now,
+                                expires_at: now + dur,
+                            });
+                        }
+                        PoolFullPolicy::Reject => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct RunnerRuntime {
     pub authority: ControlAuthority,
     pub breaker: CircuitBreaker,
@@ -69,10 +391,13 @@ pub struct RunnerRuntime {
     pub motor: Arc<Mutex<HumanMotorEngine>>,
     pub target: Mutex<TargetSelection>,
     pub active_keymap: Mutex<KeymapConfig>,
+    pub behavior_engine: Mutex<BehaviorEngine>,
     pub state_vector: Mutex<[f64; STATE_DIM]>,
     pub last_status_detail: Mutex<String>,
+    pub last_benchmark_report: Mutex<Option<BenchmarkReport>>,
     pub waiting_for_focus: AtomicBool,
     pub recent_events: Mutex<VecDeque<ExecutedKeyEvent>>,
+    pending_hook_keys: Mutex<VecDeque<String>>,
     worker_active: Arc<AtomicBool>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     observers: Mutex<(Option<DispatchObserver>, Option<StateObserver>)>,
@@ -90,10 +415,13 @@ impl RunnerRuntime {
             motor: Arc::new(Mutex::new(motor)),
             target: Mutex::new(TargetSelection::default()),
             active_keymap: Mutex::new(KeymapConfig::default()),
+            behavior_engine: Mutex::new(BehaviorEngine::default()),
             state_vector: Mutex::new([0.0; STATE_DIM]),
             last_status_detail: Mutex::new("Standby".to_string()),
+            last_benchmark_report: Mutex::new(None),
             waiting_for_focus: AtomicBool::new(false),
             recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
+            pending_hook_keys: Mutex::new(VecDeque::with_capacity(16)),
             worker_active: Arc::new(AtomicBool::new(false)),
             worker_handle: Mutex::new(None),
             observers: Mutex::new((None, None)),
@@ -107,7 +435,32 @@ impl RunnerRuntime {
         *guard = (Some(on_dispatch), Some(on_state));
     }
 
+    pub fn step_behavior_at(
+        &self,
+        now: Duration,
+        incoming_key: Option<&str>,
+        signals: Option<&BTreeMap<String, f64>>,
+    ) -> BehaviorStepOutput {
+        let km = self
+            .active_keymap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut engine = self
+            .behavior_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        engine.step(&km, now, incoming_key, signals)
+    }
+
     pub fn update_keymap(&self, keymap: KeymapConfig) {
+        {
+            let mut engine = self
+                .behavior_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            engine.sync_keymap(&keymap);
+        }
         #[cfg(target_os = "windows")]
         {
             let arm_vk = key_to_vk(&keymap.arm_toggle_key).unwrap_or(0x14);
@@ -141,11 +494,21 @@ impl RunnerRuntime {
     }
 
     pub fn target_snapshot(&self) -> TargetSelection {
-        self.target.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn status_detail(&self) -> String {
         self.last_status_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn benchmark_report(&self) -> Option<BenchmarkReport> {
+        self.last_benchmark_report
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -182,7 +545,11 @@ impl RunnerRuntime {
             if guard.is_some() {
                 return;
             }
-            let km = self.active_keymap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let km = self
+                .active_keymap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let arm_vk = key_to_vk(&km.arm_toggle_key).unwrap_or(0x14);
             let shut_vk = key_to_vk(&km.shutdown_key).unwrap_or(0x13);
             let rt = Arc::clone(self);
@@ -201,15 +568,31 @@ impl RunnerRuntime {
                         }
                         HookSignal::Shutdown => {
                             rt.pause();
-                            *rt.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
+                            *rt.last_status_detail
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
                                 "Emergency stop (shutdown hotkey)".into();
                             rt.notify_state();
                         }
-                        HookSignal::HumanInput => {
+                        HookSignal::HumanInput(maybe_vk) => {
+                            if let Some(vk) = maybe_vk {
+                                if let Some(kname) = vk_to_key_name(vk as u16) {
+                                    let mut q = rt
+                                        .pending_hook_keys
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if q.len() >= 16 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(kname);
+                                }
+                            }
                             if rt.authority.state() == AuthorityState::Armed {
                                 let now = now_seconds();
                                 if rt.authority.human_input(now) {
-                                    *rt.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    *rt.last_status_detail
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
                                         "Human override detected — paused 4.0s".into();
                                     rt.notify_state();
                                 }
@@ -239,21 +622,27 @@ impl RunnerRuntime {
 
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         let target = self.target_snapshot();
-        if target.mode == TargetMode::Windows && (!target.confirmed || target.title.trim().is_empty())
+        if target.mode == TargetMode::Windows
+            && (!target.confirmed || target.title.trim().is_empty())
         {
-            return Err("Windows 창에 물리 키를 전송하려면 대상 창 선택 후 '실행 확인' 체크가 필요합니다.".into());
+            return Err(
+                "Windows 창에 물리 키를 전송하려면 대상 창 선택 후 '실행 확인' 체크가 필요합니다."
+                    .into(),
+            );
         }
-        let has_rules = !self
-            .active_keymap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .input_rules
-            .is_empty();
+        let has_rules = {
+            let km = self.active_keymap.lock().unwrap_or_else(|e| e.into_inner());
+            !km.input_rules.is_empty() || !km.behavior_rules.is_empty()
+        };
         if !has_rules {
             return Err("실행할 Behavior Rules가 없습니다. 먼저 우측 AI 채팅 또는 규칙 추가로 1개 이상 등록해 주세요.".into());
         }
 
         self.breaker.reset();
+        *self
+            .last_benchmark_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.waiting_for_focus.store(false, Ordering::Release);
         if self.authority.state() != AuthorityState::Armed {
             self.authority.fail_closed();
@@ -263,12 +652,14 @@ impl RunnerRuntime {
         // or keep hotkey watch always on while armed flag mirrors target safety.
         self.set_hook_armed(target.mode == TargetMode::Windows);
 
-        *self.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
-            if target.mode == TargetMode::Windows {
-                format!("Armed · {}", target.title)
-            } else {
-                "Running · Sandbox (Virtual)".into()
-            };
+        *self
+            .last_status_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = if target.mode == TargetMode::Windows {
+            format!("Armed · {}", target.title)
+        } else {
+            "Running · Sandbox (Virtual)".into()
+        };
 
         if !self.worker_active.swap(true, Ordering::AcqRel) {
             let rt = Arc::clone(self);
@@ -287,8 +678,16 @@ impl RunnerRuntime {
         self.set_hook_armed(false);
         self.waiting_for_focus.store(false, Ordering::Release);
         self.worker_active.store(false, Ordering::Release);
-        *self.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) = "Standby".into();
-        if let Some(handle) = self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        *self
+            .last_status_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "Standby".into();
+        if let Some(handle) = self
+            .worker_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = handle.join();
         }
         self.notify_state();
@@ -323,10 +722,17 @@ impl RunnerRuntime {
 
     fn run_loop(self: Arc<Self>) {
         let mut last_fired: HashMap<usize, Instant> = HashMap::new();
+        let mut next_jittered_wait: HashMap<usize, f64> = HashMap::new();
         let mut rule_cursor: usize = 0;
         let mut seq: u64 = 0;
         let mut telemetry = IntegrityTelemetry::default();
-        let mut prev_dispatch_at: Option<Instant> = None;
+        // These timestamps represent the start of successful dispatches, which is the runner's
+        // press-to-press contract. The loop polling timestamp is intentionally not used here.
+        let mut prev_press_at: Option<Instant> = None;
+        let mut prev_dwell_ms: Option<u32> = None;
+        let mut prev_dispatched_key: Option<String> = None;
+        let loop_start = Instant::now();
+        let mut pending_behavior_keys: VecDeque<(String, String)> = VecDeque::new();
 
         while self.worker_active.load(Ordering::Acquire) {
             let now_mono = Instant::now();
@@ -358,39 +764,79 @@ impl RunnerRuntime {
             let target = self.target_snapshot();
             self.set_hook_armed(target.mode == TargetMode::Windows);
 
-            let km = self.active_keymap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let km = self
+                .active_keymap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let state_vec = *self.state_vector.lock().unwrap_or_else(|e| e.into_inner());
             let rules = &km.input_rules;
-            if rules.is_empty() {
+            if !km.behavior_rules.is_empty() && pending_behavior_keys.is_empty() {
+                let incoming_hook_key = self
+                    .pending_hook_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front();
+                let mut engine = self
+                    .behavior_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let step_out = engine.step(
+                    &km,
+                    now_mono.duration_since(loop_start),
+                    incoming_hook_key.as_deref(),
+                    None,
+                );
+                let label = step_out
+                    .fired_rule_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "BEHAVIOR".to_string());
+                for k in step_out.dispatched_keys {
+                    pending_behavior_keys.push_back((label.clone(), k));
+                }
+            }
+            if rules.is_empty() && pending_behavior_keys.is_empty() {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
 
-            // Pick next eligible due rule in round-robin priority order.
+            // Pick next eligible due rule: pending behavior rule keys first, then InputRule round-robin.
             let mut chosen: Option<(usize, String, f64)> = None;
-            for offset in 0..rules.len() {
-                let idx = (rule_cursor + offset) % rules.len();
-                let rule = &rules[idx];
-                if !rule_conditions_match(rule, &state_vec) {
-                    continue;
-                }
-                let elapsed_s = last_fired
-                    .get(&idx)
-                    .map(|t| now_mono.saturating_duration_since(*t).as_secs_f64())
-                    .unwrap_or(f64::INFINITY);
+            if let Some((_label, bkey)) = pending_behavior_keys.pop_front() {
+                chosen = Some((0, bkey, 0.08));
+            } else {
+                for offset in 0..rules.len() {
+                    let idx = (rule_cursor + offset) % rules.len();
+                    let rule = &rules[idx];
+                    if !rule_conditions_match(rule, &state_vec) {
+                        continue;
+                    }
+                    let elapsed_s = last_fired
+                        .get(&idx)
+                        .map(|t| now_mono.saturating_duration_since(*t).as_secs_f64())
+                        .unwrap_or(f64::INFINITY);
 
-                // Compute natural human rhythm variation while never violating minimum interval.
-                let min_req = rule.minimum_interval_seconds.max(0.08);
-                let target_wait = if let Some(refresh) = rule.refresh_interval_seconds {
-                    refresh.max(min_req)
-                } else {
-                    min_req.max(0.28)
-                };
-                if elapsed_s >= target_wait {
-                    let key = rule.keys[0].clone();
-                    chosen = Some((idx, key, target_wait));
-                    rule_cursor = (idx + 1) % rules.len();
-                    break;
+                    // Compute natural human rhythm variation while never violating minimum interval.
+                    let min_req = rule.minimum_interval_seconds.max(0.08);
+                    let base_wait = if let Some(refresh) = rule.refresh_interval_seconds {
+                        refresh.max(min_req)
+                    } else {
+                        min_req.max(0.28)
+                    };
+                    let target_wait = *next_jittered_wait.entry(idx).or_insert_with(|| {
+                        let mut m = self.motor.lock().unwrap_or_else(|e| e.into_inner());
+                        m.sample_rule_jitter_seconds(base_wait, min_req)
+                    });
+                    if elapsed_s >= target_wait {
+                        let key = rule.keys[0].clone();
+                        chosen = Some((idx, key, target_wait));
+                        rule_cursor = (idx + 1) % rules.len();
+                        let mut m = self.motor.lock().unwrap_or_else(|e| e.into_inner());
+                        next_jittered_wait
+                            .insert(idx, m.sample_rule_jitter_seconds(base_wait, min_req));
+                        break;
+                    }
                 }
             }
 
@@ -399,9 +845,9 @@ impl RunnerRuntime {
                 continue;
             };
 
-            let (dwell_ms, flight_ms, _rollover) = {
+            let (dwell_ms, flight_ms, rollover_ms) = {
                 let mut m = self.motor.lock().unwrap_or_else(|e| e.into_inner());
-                m.sample_key_timing(&key, Some(900.0))
+                m.sample_key_timing(&key, None)
             };
 
             let Ok(Some(step)) = self.authority.begin_authorized_step() else {
@@ -418,6 +864,7 @@ impl RunnerRuntime {
                 pointer_delta: (0, 0),
             };
 
+            let press_started_at = Instant::now();
             let dispatch_result: Result<(), IoError> = match target.mode {
                 TargetMode::Virtual => self.sandbox.dispatch(&action, &step),
                 TargetMode::Windows => {
@@ -443,44 +890,95 @@ impl RunnerRuntime {
             match dispatch_result {
                 Ok(()) => {
                     self.waiting_for_focus.store(false, Ordering::Release);
-                    let interval_ms = prev_dispatch_at
-                        .map(|t| now_mono.saturating_duration_since(t).as_millis() as u32)
+                    let interval_ms = prev_press_at
+                        .map(|t| press_started_at.saturating_duration_since(t).as_millis() as u32)
                         .unwrap_or(0);
-                    if let Some(prev) = prev_dispatch_at {
-                        telemetry.intervals.push(now_mono.saturating_duration_since(prev).as_secs_f64());
+                    if let Some(prev) = prev_press_at {
+                        telemetry.intervals.push(
+                            press_started_at
+                                .saturating_duration_since(prev)
+                                .as_secs_f64(),
+                        );
+                        let dist = prev_dispatched_key
+                            .as_deref()
+                            .map(|pk| qwerty_distance(pk, &key))
+                            .unwrap_or(2.5);
+                        telemetry.key_distances.push(dist);
+                        // Pair the interval ending at this press with the dwell from the preceding
+                        // press. This keeps dwell-flight correlation aligned to one transition.
+                        telemetry
+                            .dwells_ms
+                            .push(prev_dwell_ms.unwrap_or(dwell_ms) as f64);
                     }
-                    prev_dispatch_at = Some(now_mono);
+                    prev_press_at = Some(press_started_at);
+                    prev_dwell_ms = Some(dwell_ms);
+                    prev_dispatched_key = Some(key.clone());
                     last_fired.insert(rule_idx, Instant::now());
 
                     telemetry.actions.push(key.clone());
                     if telemetry.intervals.len() > MAX_TELEMETRY_WINDOW {
                         telemetry.intervals.remove(0);
                     }
+                    if telemetry.key_distances.len() > MAX_TELEMETRY_WINDOW {
+                        telemetry.key_distances.remove(0);
+                    }
+                    if telemetry.dwells_ms.len() > MAX_TELEMETRY_WINDOW {
+                        telemetry.dwells_ms.remove(0);
+                    }
                     if telemetry.actions.len() > MAX_TELEMETRY_WINDOW {
                         telemetry.actions.remove(0);
                     }
 
+                    // The benchmark report is diagnostic telemetry. It is recorded and exposed
+                    // through the runtime while the window is warming up, but it never trips the
+                    // fail-closed breaker by itself.
+                    let benchmark_report = self.critic.analyze_benchmarks(&telemetry);
+                    *self
+                        .last_benchmark_report
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(benchmark_report.clone());
+
                     // Run IntegrityCritic cadence safety check (only enforce entropy collapse when >=2 rules exist).
                     let report = self.critic.analyze(&telemetry);
                     let multi_rule = rules.len() >= 2;
-                    let critical_trip =
-                        report.fixed_035_artifact || report.periodic_collapse || (multi_rule && report.entropy_collapse);
+                    let critical_trip = report.fixed_035_artifact
+                        || report.periodic_collapse
+                        || (multi_rule && report.entropy_collapse);
                     if critical_trip {
                         self.breaker.trip(report.reasons.join(", "));
                         self.authority.fail_closed();
-                        *self.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
+                        *self
+                            .last_status_detail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
                             format!("Breaker tripped: {}", report.reasons.join(", "));
                         self.worker_active.store(false, Ordering::Release);
                         self.notify_state();
                         break;
                     }
 
-                    *self.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
-                        if target.mode == TargetMode::Windows {
-                            format!("Sending to {}", target.title)
-                        } else {
-                            "Running · Sandbox (Virtual)".into()
-                        };
+                    let base_status = if target.mode == TargetMode::Windows {
+                        format!("Sending to {}", target.title)
+                    } else {
+                        "Running · Sandbox (Virtual)".into()
+                    };
+                    let benchmark_status = if benchmark_report.insufficient_data {
+                        format!(
+                            " · Benchmark warming ({}/{})",
+                            benchmark_report.sample_count, self.critic.minimum_samples
+                        )
+                    } else {
+                        format!(
+                            " · B1-B5 score={:.0} margin={:.2}",
+                            benchmark_report.human_likeness_score(),
+                            benchmark_report.min_margin
+                        )
+                    };
+                    *self
+                        .last_status_detail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        format!("{base_status}{benchmark_status}");
 
                     seq += 1;
                     self.record_event(ExecutedKeyEvent {
@@ -498,18 +996,20 @@ impl RunnerRuntime {
                         },
                     });
 
-                    // Wait randomized flight time in small slices so Pause responds within ~30ms.
-                    let flight_sleep_ms = (flight_ms as u64).clamp(60, 450);
+                    // Wait randomized flight time (adjusted by rollover overlap) in small slices so Pause responds within ~30ms.
+                    let flight_sleep_ms = (flight_ms.saturating_sub(rollover_ms) as u64).max(35);
                     let slice_end = Instant::now() + Duration::from_millis(flight_sleep_ms);
-                    while self.worker_active.load(Ordering::Acquire) && Instant::now() < slice_end
-                    {
+                    while self.worker_active.load(Ordering::Acquire) && Instant::now() < slice_end {
                         thread::sleep(Duration::from_millis(30));
                     }
                 }
                 Err(IoError::FocusMismatch { expected, actual }) => {
                     self.waiting_for_focus.store(true, Ordering::Release);
                     let actual_label = if actual.is_empty() { "없음" } else { &actual };
-                    *self.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *self
+                        .last_status_detail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
                         format!("포커스 대기 중: '{expected}' (현재 창: '{actual_label}')");
                     self.notify_state();
                     thread::sleep(Duration::from_millis(120));
@@ -522,8 +1022,10 @@ impl RunnerRuntime {
                     self.waiting_for_focus.store(false, Ordering::Release);
                     self.authority.fail_closed();
                     self.breaker.trip(err.to_string());
-                    *self.last_status_detail.lock().unwrap_or_else(|e| e.into_inner()) =
-                        format!("Stopped: {err}");
+                    *self
+                        .last_status_detail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = format!("Stopped: {err}");
                     self.worker_active.store(false, Ordering::Release);
                     self.notify_state();
                     break;
@@ -534,9 +1036,13 @@ impl RunnerRuntime {
 }
 
 fn rule_conditions_match(rule: &InputRule, state: &[f64; STATE_DIM]) -> bool {
-    rule.conditions
-        .iter()
-        .all(|c| state.get(c.state_index).copied().map(|v| c.matches_value(v)).unwrap_or(false))
+    rule.conditions.iter().all(|c| {
+        state
+            .get(c.state_index)
+            .copied()
+            .map(|v| c.matches_value(v))
+            .unwrap_or(false)
+    })
 }
 
 fn now_seconds() -> f64 {
@@ -584,7 +1090,9 @@ mod tests {
         assert!(!rt.sandbox.dispatched_actions().is_empty());
         let events = rt.recent_event_list();
         assert!(!events.is_empty());
-        assert!(events.iter().all(|e| e.is_virtual && e.status == "simulated"));
+        assert!(events
+            .iter()
+            .all(|e| e.is_virtual && e.status == "simulated"));
     }
 
     #[test]
@@ -601,5 +1109,156 @@ mod tests {
         rt.configure_target(TargetMode::Windows, "Notepad".into(), false)
             .unwrap();
         assert!(rt.start().is_err());
+    }
+
+    #[test]
+    fn composable_primitives_execute_cycle_pool_breather_and_relocate_scenario() {
+        use crate::rules::{
+            BehaviorEffect, BehaviorGuard, BehaviorRule, PoolFullPolicy, PoolRetriggerPolicy,
+            ReactionWindowDef, RuleTrigger, StateVarDef, TimerPoolDef,
+        };
+
+        let mut km = KeymapConfig::default();
+        km.state_vars = vec![StateVarDef {
+            name: "pos".into(),
+            initial: 1.0,
+        }];
+        km.timer_pools = vec![
+            TimerPoolDef {
+                id: "d_pool".into(),
+                duration_seconds: 30.0,
+                max_slots: 3,
+                on_full: PoolFullPolicy::RefreshOldest,
+                on_retrigger: PoolRetriggerPolicy::AddOrFullPolicy,
+            },
+            TimerPoolDef {
+                id: "key2_pool".into(),
+                duration_seconds: 60.0,
+                max_slots: 1,
+                on_full: PoolFullPolicy::RefreshOldest,
+                on_retrigger: PoolRetriggerPolicy::RelocateKeepExpiry,
+            },
+        ];
+        km.reaction_windows = vec![ReactionWindowDef {
+            id: "breather".into(),
+            duration_seconds: 5.0,
+            cancel_keys: vec!["a".into(), "d".into()],
+            suppress_target_on_cancel: true,
+        }];
+        km.behavior_rules = vec![
+            BehaviorRule {
+                id: "cycle_up".into(),
+                priority: 10,
+                trigger: RuleTrigger::OnKey { key: "UP".into() },
+                guards: vec![],
+                effects: vec![BehaviorEffect::CycleVar {
+                    var: "pos".into(),
+                    min: 1,
+                    max: 3,
+                    step: 1,
+                }],
+            },
+            BehaviorRule {
+                id: "cancel_breather_a".into(),
+                priority: 100,
+                trigger: RuleTrigger::OnKey { key: "a".into() },
+                guards: vec![BehaviorGuard::WindowOpen {
+                    window_id: "breather".into(),
+                }],
+                effects: vec![BehaviorEffect::CancelWindow {
+                    window_id: "breather".into(),
+                }],
+            },
+            BehaviorRule {
+                id: "cancel_breather_d".into(),
+                priority: 100,
+                trigger: RuleTrigger::OnKey { key: "d".into() },
+                guards: vec![BehaviorGuard::WindowOpen {
+                    window_id: "breather".into(),
+                }],
+                effects: vec![BehaviorEffect::CancelWindow {
+                    window_id: "breather".into(),
+                }],
+            },
+            BehaviorRule {
+                id: "d_timer".into(),
+                priority: 10,
+                trigger: RuleTrigger::OnKey { key: "d".into() },
+                guards: vec![BehaviorGuard::WindowClosed {
+                    window_id: "breather".into(),
+                }],
+                effects: vec![BehaviorEffect::TriggerPool {
+                    pool_id: "d_pool".into(),
+                    key_by_var: Some("pos".into()),
+                }],
+            },
+            BehaviorRule {
+                id: "key2_relocate".into(),
+                priority: 10,
+                trigger: RuleTrigger::OnKey { key: "2".into() },
+                guards: vec![],
+                effects: vec![BehaviorEffect::TriggerPool {
+                    pool_id: "key2_pool".into(),
+                    key_by_var: Some("pos".into()),
+                }],
+            },
+        ];
+        km.normalize_and_validate().unwrap();
+
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 99));
+        rt.update_keymap(km.clone());
+
+        // 1. Position starts at 1, UP cycles 1 -> 2 -> 3 -> 1.
+        rt.step_behavior_at(Duration::from_secs(0), Some("d"), None); // slot pos=1, exp=30s
+        rt.step_behavior_at(Duration::from_secs(1), Some("UP"), None); // pos=2
+        rt.step_behavior_at(Duration::from_secs(2), Some("d"), None); // slot pos=2, exp=32s
+        rt.step_behavior_at(Duration::from_secs(3), Some("UP"), None); // pos=3
+        rt.step_behavior_at(Duration::from_secs(4), Some("d"), None); // slot pos=3, exp=34s
+        rt.step_behavior_at(Duration::from_secs(5), Some("UP"), None); // wraps back to pos=1
+
+        {
+            let eng = rt.behavior_engine.lock().unwrap();
+            assert_eq!(eng.vars["pos"], 1.0);
+            assert_eq!(eng.pools["d_pool"].len(), 3);
+            assert_eq!(eng.pools["d_pool"][0].expires_at, Duration::from_secs(30));
+        }
+
+        // 2. 4th D at t=10s refreshes the oldest slot (idx 0) to 10+30 = 40s.
+        rt.step_behavior_at(Duration::from_secs(10), Some("d"), None);
+        {
+            let eng = rt.behavior_engine.lock().unwrap();
+            assert_eq!(eng.pools["d_pool"].len(), 3);
+            assert_eq!(eng.pools["d_pool"][0].expires_at, Duration::from_secs(40));
+        }
+
+        // 3. Open 5s breather window at t=12s; pressing D at t=14s cancels window & suppresses D timer.
+        {
+            let mut eng = rt.behavior_engine.lock().unwrap();
+            eng.open_windows
+                .insert("breather".into(), Duration::from_secs(17));
+        }
+        let breather_out = rt.step_behavior_at(Duration::from_secs(14), Some("d"), None);
+        assert!(breather_out.suppressed_by_window);
+        assert!(!breather_out.fired_rule_ids.contains(&"d_timer".to_string()));
+
+        // 4. Key 2 at t=15s (pos=1) starts 60s timer (exp=75s); UP->pos=2, Key 2 at t=25s moves slot to "2" keeping exp=75s.
+        rt.step_behavior_at(Duration::from_secs(15), Some("2"), None);
+        rt.step_behavior_at(Duration::from_secs(20), Some("UP"), None);
+        rt.step_behavior_at(Duration::from_secs(25), Some("2"), None);
+        {
+            let eng = rt.behavior_engine.lock().unwrap();
+            let slot = &eng.pools["key2_pool"][0];
+            assert_eq!(slot.slot_key, "2");
+            assert_eq!(slot.expires_at, Duration::from_secs(75));
+        }
+
+        // 5. After t=76s (>75s), pressing Key 2 creates a fresh 60s timer (exp=136s).
+        rt.step_behavior_at(Duration::from_secs(76), Some("2"), None);
+        {
+            let eng = rt.behavior_engine.lock().unwrap();
+            let slot = &eng.pools["key2_pool"][0];
+            assert_eq!(slot.slot_key, "2");
+            assert_eq!(slot.expires_at, Duration::from_secs(136));
+        }
     }
 }

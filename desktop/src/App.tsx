@@ -18,11 +18,15 @@ import {
 import {
   AdapterStatusItem,
   AssistantStatus,
+  BehaviorRule,
   ExecutedKeyEvent,
   InputRule,
   Project,
   QueuedInputItem,
+  ReactionWindowDef,
   RuntimeSnapshot,
+  StateVarDef,
+  TimerPoolDef,
   WindowTarget,
   configureTarget,
   createProject,
@@ -58,9 +62,35 @@ const KEYBOARD_ROWS = [
 
 interface ChatProposal {
   rules: InputRule[];
+  stateVars?: StateVarDef[];
+  timerPools?: TimerPoolDef[];
+  reactionWindows?: ReactionWindowDef[];
+  behaviorRules?: BehaviorRule[];
   modelUsed: string;
   usedRemote: boolean;
   resolved?: "applied" | "cancelled";
+}
+
+function formatBehaviorRuleLabel(rule: BehaviorRule): string {
+  const trig =
+    rule.trigger.kind === "on_key"
+      ? `ON ${rule.trigger.key.toUpperCase()}`
+      : rule.trigger.kind === "on_interval"
+      ? `EVERY ${rule.trigger.seconds}s`
+      : rule.trigger.kind === "on_timer_expire"
+      ? `EXPIRE ${rule.trigger.pool_id}`
+      : `SIG ${rule.trigger.signal}`;
+  const eff = (rule.effects ?? [])
+    .map((e) => {
+      if (e.kind === "cycle_var") return `Cycle(${e.var} ${e.min}..${e.max})`;
+      if (e.kind === "trigger_pool") return `Pool(${e.pool_id}${e.key_by_var ? `@${e.key_by_var}` : ""})`;
+      if (e.kind === "cancel_window") return `Cancel(${e.window_id})`;
+      if (e.kind === "open_window") return `Open(${e.window_id})`;
+      if (e.kind === "dispatch_keys") return `Key(${e.keys.join("+").toUpperCase()})`;
+      return e.kind;
+    })
+    .join(", ");
+  return eff ? `${trig} → ${eff}` : trig;
 }
 
 interface ChatItem {
@@ -128,8 +158,12 @@ export default function App() {
   const [selectedTitle, setSelectedTitle] = useState<string>("Sandbox (Virtual)");
   const [targetConfirmed, setTargetConfirmed] = useState<boolean>(false);
 
+  const [manualRuleKind, setManualRuleKind] = useState<"periodic" | "cycle" | "pool" | "gate">("periodic");
   const [manualKey, setManualKey] = useState<string>("d");
   const [manualRefresh, setManualRefresh] = useState<string>("15");
+  const [manualParamA, setManualParamA] = useState<string>("pos");
+  const [manualParamB, setManualParamB] = useState<string>("3");
+  const [manualPoolPolicy, setManualPoolPolicy] = useState<"refresh_oldest" | "relocate_keep_expiry">("refresh_oldest");
   const [showAddRule, setShowAddRule] = useState<boolean>(false);
 
   const [chatInput, setChatInput] = useState<string>("");
@@ -496,6 +530,31 @@ export default function App() {
     }
   }
 
+  async function handleRemovePrimitive(
+    kind: "state_vars" | "timer_pools" | "reaction_windows" | "behavior_rules",
+    index: number
+  ) {
+    if (!activeProject) return;
+    try {
+      const current = activeProject.keymap_data[kind] ?? [];
+      const nextList = current.filter((_, i) => i !== index);
+      const updated = await saveProject({
+        projectId: activeProject.meta.project_id,
+        keymapData: {
+          ...activeProject.keymap_data,
+          [kind]: nextList,
+        },
+      });
+      setProjects((prev) =>
+        prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
+      );
+      flashSaved("✓ 저장됨");
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  }
+
   async function handleRemoveRule(index: number) {
     if (!activeProject) return;
     try {
@@ -517,24 +576,108 @@ export default function App() {
     if (!activeProject) return;
     const key = manualKey.trim();
     const sec = parseFloat(manualRefresh);
-    if (!key || !Number.isFinite(sec) || sec <= 0) {
-      setErrorText("키와 유효한 반복 초(>0)를 입력해 주세요.");
-      return;
-    }
     try {
-      const nextRules: InputRule[] = [
-        ...activeProject.keymap_data.input_rules,
-        {
-          keys: [key],
-          minimum_interval_seconds: Math.min(0.5, sec),
-          refresh_interval_seconds: sec,
-        },
-      ];
-      const updated = await saveProjectRules(activeProject.meta.project_id, nextRules);
-      setProjects((prev) =>
-        prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
-      );
-      setQueue(await previewInputQueue(updated.meta.project_id));
+      if (manualRuleKind === "periodic") {
+        if (!key || !Number.isFinite(sec) || sec <= 0) {
+          setErrorText("키와 유효한 반복 초(>0)를 입력해 주세요.");
+          return;
+        }
+        const nextRules: InputRule[] = [
+          ...activeProject.keymap_data.input_rules,
+          {
+            keys: [key],
+            minimum_interval_seconds: Math.min(0.5, sec),
+            refresh_interval_seconds: sec,
+          },
+        ];
+        const updated = await saveProjectRules(activeProject.meta.project_id, nextRules);
+        setProjects((prev) =>
+          prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
+        );
+        setQueue(await previewInputQueue(updated.meta.project_id));
+      } else {
+        const km = activeProject.keymap_data;
+        const nextStateVars = [...(km.state_vars ?? [])];
+        const nextPools = [...(km.timer_pools ?? [])];
+        const nextWindows = [...(km.reaction_windows ?? [])];
+        const nextBehavior = [...(km.behavior_rules ?? [])];
+        const stamp = Date.now().toString().slice(-4);
+
+        if (manualRuleKind === "cycle") {
+          const varName = manualParamA.trim() || "pos";
+          const maxVal = Math.max(2, parseInt(manualParamB, 10) || 3);
+          if (!nextStateVars.some((v) => v.name === varName)) {
+            nextStateVars.push({ name: varName, initial: 1 });
+          }
+          nextBehavior.push({
+            id: `cycle_${varName}_${stamp}`,
+            priority: 10,
+            trigger: { kind: "on_key", key: key || "UP" },
+            effects: [{ kind: "cycle_var", var: varName, min: 1, max: maxVal, step: 1 }],
+          });
+        } else if (manualRuleKind === "pool") {
+          const poolId = manualParamA.trim() || `pool_${stamp}`;
+          const slots = Math.max(1, parseInt(manualParamB, 10) || 3);
+          const dur = Number.isFinite(sec) && sec > 0 ? sec : 30;
+          if (!nextPools.some((p) => p.id === poolId)) {
+            nextPools.push({
+              id: poolId,
+              duration_seconds: dur,
+              max_slots: slots,
+              on_full: "refresh_oldest",
+              on_retrigger:
+                manualPoolPolicy === "relocate_keep_expiry"
+                  ? "relocate_keep_expiry"
+                  : "add_or_full_policy",
+            });
+          }
+          const refVar = nextStateVars[0]?.name ?? null;
+          nextBehavior.push({
+            id: `trig_${poolId}_${stamp}`,
+            priority: 10,
+            trigger: { kind: "on_key", key: key || "d" },
+            effects: [{ kind: "trigger_pool", pool_id: poolId, key_by_var: refVar }],
+          });
+        } else {
+          const winId = manualParamA.trim() || `gate_${stamp}`;
+          const dur = Number.isFinite(sec) && sec > 0 ? sec : 5;
+          const cancelKeys = (manualParamB || "a,d")
+            .split(",")
+            .map((k) => k.trim())
+            .filter(Boolean);
+          if (!nextWindows.some((w) => w.id === winId)) {
+            nextWindows.push({
+              id: winId,
+              duration_seconds: dur,
+              cancel_keys: cancelKeys.length > 0 ? cancelKeys : ["a", "d"],
+              suppress_target_on_cancel: true,
+            });
+          }
+          for (const ck of cancelKeys.length > 0 ? cancelKeys : ["a", "d"]) {
+            nextBehavior.push({
+              id: `cancel_${winId}_${ck}_${stamp}`,
+              priority: 100,
+              trigger: { kind: "on_key", key: ck },
+              guards: [{ kind: "window_open", window_id: winId }],
+              effects: [{ kind: "cancel_window", window_id: winId }],
+            });
+          }
+        }
+
+        const updated = await saveProject({
+          projectId: activeProject.meta.project_id,
+          keymapData: {
+            ...km,
+            state_vars: nextStateVars,
+            timer_pools: nextPools,
+            reaction_windows: nextWindows,
+            behavior_rules: nextBehavior,
+          },
+        });
+        setProjects((prev) =>
+          prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
+        );
+      }
       setShowAddRule(false);
       flashSaved("✓ 저장됨");
       setErrorText(null);
@@ -552,7 +695,36 @@ export default function App() {
         ...activeProject.keymap_data.input_rules,
         ...targetMsg.proposal.rules,
       ];
-      const updated = await saveProjectRules(activeProject.meta.project_id, nextRules);
+      const hasPrimitives =
+        (targetMsg.proposal.stateVars?.length ?? 0) > 0 ||
+        (targetMsg.proposal.timerPools?.length ?? 0) > 0 ||
+        (targetMsg.proposal.reactionWindows?.length ?? 0) > 0 ||
+        (targetMsg.proposal.behaviorRules?.length ?? 0) > 0;
+      const updated = hasPrimitives
+        ? await saveProject({
+            projectId: activeProject.meta.project_id,
+            keymapData: {
+              ...activeProject.keymap_data,
+              input_rules: nextRules,
+              state_vars: [
+                ...(activeProject.keymap_data.state_vars ?? []),
+                ...(targetMsg.proposal.stateVars ?? []),
+              ],
+              timer_pools: [
+                ...(activeProject.keymap_data.timer_pools ?? []),
+                ...(targetMsg.proposal.timerPools ?? []),
+              ],
+              reaction_windows: [
+                ...(activeProject.keymap_data.reaction_windows ?? []),
+                ...(targetMsg.proposal.reactionWindows ?? []),
+              ],
+              behavior_rules: [
+                ...(activeProject.keymap_data.behavior_rules ?? []),
+                ...(targetMsg.proposal.behaviorRules ?? []),
+              ],
+            },
+          })
+        : await saveProjectRules(activeProject.meta.project_id, nextRules);
       setProjects((prev) =>
         prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
       );
@@ -604,9 +776,13 @@ export default function App() {
           role: "assistant",
           text: res.explanation,
           proposal:
-            res.proposed_rules.length > 0
+            res.proposed_rules.length > 0 || (res.proposed_behavior_rules?.length ?? 0) > 0
               ? {
                   rules: res.proposed_rules,
+                  stateVars: res.proposed_state_vars,
+                  timerPools: res.proposed_timer_pools,
+                  reactionWindows: res.proposed_reaction_windows,
+                  behaviorRules: res.proposed_behavior_rules,
                   modelUsed: res.model_used,
                   usedRemote: res.used_remote_llm,
                 }
@@ -951,7 +1127,7 @@ export default function App() {
               <span className="text-xs font-medium text-zinc-300 mr-1">Behavior Rules</span>
               {(activeProject?.keymap_data.input_rules ?? []).map((rule, idx) => (
                 <span
-                  key={idx}
+                  key={`ir-${idx}`}
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-zinc-800 bg-zinc-900/90 text-xs text-zinc-200"
                 >
                   <span>{formatRuleLabel(rule)}</span>
@@ -960,6 +1136,78 @@ export default function App() {
                     onClick={() => void handleRemoveRule(idx)}
                     className="text-zinc-500 hover:text-rose-400 transition"
                     title="규칙 삭제"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+              {(activeProject?.keymap_data.state_vars ?? []).map((sv, idx) => (
+                <span
+                  key={`sv-${idx}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-emerald-800/70 bg-emerald-950/40 text-xs text-emerald-200"
+                >
+                  <span>{`VAR ${sv.name}=${sv.initial}`}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemovePrimitive("state_vars", idx)}
+                    className="text-emerald-400/70 hover:text-rose-400 transition"
+                    title="상태 변수 삭제"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+              {(activeProject?.keymap_data.timer_pools ?? []).map((tp, idx) => (
+                <span
+                  key={`tp-${idx}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-sky-800/70 bg-sky-950/40 text-xs text-sky-200"
+                >
+                  <span>{`POOL ${tp.id} (${tp.duration_seconds}s × ${tp.max_slots} · ${
+                    tp.on_retrigger === "relocate_keep_expiry"
+                      ? "위치이전유지"
+                      : tp.on_full === "drop_oldest"
+                      ? "선입교체"
+                      : "선입갱신"
+                  })`}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemovePrimitive("timer_pools", idx)}
+                    className="text-sky-400/70 hover:text-rose-400 transition"
+                    title="타이머 풀 삭제"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+              {(activeProject?.keymap_data.reaction_windows ?? []).map((rw, idx) => (
+                <span
+                  key={`rw-${idx}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-amber-800/70 bg-amber-950/40 text-xs text-amber-200"
+                >
+                  <span>{`GATE ${rw.id} (${rw.duration_seconds}s · ${rw.cancel_keys
+                    .map((k) => k.toUpperCase())
+                    .join("/")})`}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemovePrimitive("reaction_windows", idx)}
+                    className="text-amber-400/70 hover:text-rose-400 transition"
+                    title="반응창 삭제"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+              {(activeProject?.keymap_data.behavior_rules ?? []).map((br, idx) => (
+                <span
+                  key={`br-${idx}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-violet-800/70 bg-violet-950/40 text-xs text-violet-200"
+                >
+                  <span>{formatBehaviorRuleLabel(br)}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemovePrimitive("behavior_rules", idx)}
+                    className="text-violet-400/70 hover:text-rose-400 transition"
+                    title="상태 규칙 삭제"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -978,23 +1226,95 @@ export default function App() {
             {showAddRule && (
               <form
                 onSubmit={(e) => void handleAddManualRule(e)}
-                className="flex items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-[#111113] w-fit"
+                className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl border border-zinc-800 bg-[#111113] w-fit"
               >
-                <input
-                  value={manualKey}
-                  onChange={(e) => setManualKey(e.target.value)}
-                  placeholder="Key (예: d, UP, SPACE)"
-                  className="h-7 w-28 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
-                />
-                <input
-                  type="number"
-                  step="0.5"
-                  min="0.1"
-                  value={manualRefresh}
-                  onChange={(e) => setManualRefresh(e.target.value)}
-                  className="h-7 w-20 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
-                />
-                <span className="text-xs text-zinc-500">초마다</span>
+                <select
+                  value={manualRuleKind}
+                  onChange={(e) => {
+                    const kind = e.target.value as "periodic" | "cycle" | "pool" | "gate";
+                    setManualRuleKind(kind);
+                    if (kind === "cycle") {
+                      setManualKey("UP");
+                      setManualParamA("pos");
+                      setManualParamB("3");
+                    } else if (kind === "pool") {
+                      setManualKey("d");
+                      setManualParamA("d_pool");
+                      setManualParamB("3");
+                      setManualRefresh("30");
+                    } else if (kind === "gate") {
+                      setManualParamA("breather");
+                      setManualParamB("a,d");
+                      setManualRefresh("5");
+                    } else {
+                      setManualKey("d");
+                      setManualRefresh("15");
+                    }
+                  }}
+                  className="h-7 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                >
+                  <option value="periodic">주기 키 입력</option>
+                  <option value="cycle">상태 순환 (Cycle)</option>
+                  <option value="pool">타이머 풀 (Pool)</option>
+                  <option value="gate">반응창 (Gate)</option>
+                </select>
+                {manualRuleKind !== "gate" && (
+                  <input
+                    value={manualKey}
+                    onChange={(e) => setManualKey(e.target.value)}
+                    placeholder="Key (예: d, UP, 2)"
+                    className="h-7 w-24 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                  />
+                )}
+                {manualRuleKind !== "periodic" && (
+                  <>
+                    <input
+                      value={manualParamA}
+                      onChange={(e) => setManualParamA(e.target.value)}
+                      placeholder={manualRuleKind === "cycle" ? "변수명" : "ID"}
+                      className="h-7 w-24 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                    />
+                    <input
+                      value={manualParamB}
+                      onChange={(e) => setManualParamB(e.target.value)}
+                      placeholder={
+                        manualRuleKind === "cycle"
+                          ? "최대값"
+                          : manualRuleKind === "pool"
+                          ? "슬롯수"
+                          : "취소키(a,d)"
+                      }
+                      className="h-7 w-20 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                    />
+                  </>
+                )}
+                {manualRuleKind !== "cycle" && (
+                  <>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.1"
+                      value={manualRefresh}
+                      onChange={(e) => setManualRefresh(e.target.value)}
+                      className="h-7 w-16 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                    />
+                    <span className="text-xs text-zinc-500">초</span>
+                  </>
+                )}
+                {manualRuleKind === "pool" && (
+                  <select
+                    value={manualPoolPolicy}
+                    onChange={(e) =>
+                      setManualPoolPolicy(
+                        e.target.value as "refresh_oldest" | "relocate_keep_expiry"
+                      )
+                    }
+                    className="h-7 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                  >
+                    <option value="refresh_oldest">선입 갱신</option>
+                    <option value="relocate_keep_expiry">위치 이전(만료 유지)</option>
+                  </select>
+                )}
                 <button
                   type="submit"
                   className="h-7 px-3 rounded bg-white text-black text-xs font-semibold hover:bg-zinc-200"
@@ -1149,7 +1469,9 @@ export default function App() {
                 }`}
               >
                 <p>{msg.text}</p>
-                {msg.proposal && msg.proposal.rules.length > 0 && (
+                {msg.proposal &&
+                  (msg.proposal.rules.length > 0 ||
+                    (msg.proposal.behaviorRules?.length ?? 0) > 0) && (
                   <div className="mt-2.5 pt-2.5 border-t border-zinc-800 flex flex-col gap-2">
                     <div className="flex flex-col gap-1">
                       {msg.proposal.rules.map((r, rIdx) => (
@@ -1160,6 +1482,14 @@ export default function App() {
                           {formatRuleLabel(r)}
                         </div>
                       ))}
+                      {(msg.proposal.behaviorRules?.length ?? 0) > 0 && (
+                        <div className="text-[11px] font-mono text-emerald-300 bg-zinc-900/90 border border-zinc-800 rounded px-2 py-1">
+                          상태 규칙 {msg.proposal.behaviorRules?.length ?? 0}개 · 변수{" "}
+                          {msg.proposal.stateVars?.length ?? 0} · 타이머 풀{" "}
+                          {msg.proposal.timerPools?.length ?? 0} · 반응창{" "}
+                          {msg.proposal.reactionWindows?.length ?? 0}
+                        </div>
+                      )}
                     </div>
                     {!msg.proposal.resolved ? (
                       <div className="flex gap-2">
@@ -1168,8 +1498,8 @@ export default function App() {
                           onClick={() => void handleApplyProposal(msg.id)}
                           className="flex-1 h-7 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold transition"
                         >
-                          {msg.proposal.rules.length > 1
-                            ? `Apply All (${msg.proposal.rules.length})`
+                          {msg.proposal.rules.length + (msg.proposal.behaviorRules?.length ?? 0) > 1
+                            ? `Apply All (${msg.proposal.rules.length + (msg.proposal.behaviorRules?.length ?? 0)})`
                             : "Apply"}
                         </button>
                         <button
