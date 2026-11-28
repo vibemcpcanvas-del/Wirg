@@ -26,3 +26,23 @@ Living execution plan (ExecPlan) for phased, human-gated development of the `7�
 7. **Phase 06 — User-Defined Input Rules & Safe Humanistic Selection**
    - Objective: Add validated key-selection and per-key timing rules to the existing authorized decision and dispatch path, with conditional applicability and behavior-model timing subordinate to refresh constraints.
    - Status: Complete on `phase-06-custom-rules-policy`. Implementation contract and observed tests, CLI smoke, strict verifier, and diff-check evidence: `harness/build/phase-06-custom-rules-policy.md` and `harness/build-log.md`.
+
+## Tauri v2 Consumer Desktop Track (Modern Black)
+8. **Phase 07 — UX Design & Modern Black Visual Direction** (`harness/build/phase-07-modern-black-ux-design.md`)
+   - Objective: Define an approachable, clutter-free Modern Black desktop UX replacing the legacy Tkinter studio: `Adapters & Observers` live connection tiles, minimalist `Keyboard ↔ Target Window` bidirectional signal view, compact `Behavior Rules` pills, smooth sliding `Input Queue`, and monochrome approval-gated `Assistant` drawer.
+   - Status: `Complete` (design locked by stakeholder).
+9. **Phase 08 — Tauri v2 App Scaffold & Rust Data Compatibility Layer** (`harness/build/phase-08-tauri-v2-core-scaffold.md`)
+   - Objective: Scaffold `desktop/` (Tauri v2 + React/TypeScript/Tailwind Modern Black UI) and implement Rust `rules.rs`, `project_store.rs`, and `commands.rs` with 100% compatibility for `.adaptive-runner/projects/` and `keymap.json` / `input_rules` schemas.
+   - Status: `In Progress` (scaffolded; awaiting local `cargo test` and `npm run tauri dev` verification).
+10. **Phase 09 — Rust Safety Core & Win32 High-Precision I/O Engine** (`harness/build/phase-09-rust-safety-core-io.md`)
+    - Objective: Port `ControlAuthority`, `IntegrityCritic`, and `CircuitBreaker` to Rust; implement `windows-rs` focus/bounds observer, human-takeover input hook, and high-precision timer `SendInput` dispatcher behind mockable traits.
+    - Status: `In Progress` (Rust core traits, authority/integrity/virtual sandbox & IPC wired; pending local `cargo test` and Windows `SendInput` binding)
+11. **Phase 10 — Human-Like Motor Engine (Calibration, Contextual Timing & Pointer Curves)** (`harness/build/phase-10-human-motor-engine.md`)
+    - Objective: Replace hardcoded calibration samples with in-app user rhythm recording, contextual key-transition timing, key rollover, and minimum-jerk pointer trajectories.
+    - Status: `In Progress` (`motor.rs` calibration, AR(1) timing, rollover & minimum-jerk pointer trajectories wired to IPC; pending local `cargo test`)
+12. **Phase 11 — Natural-Language Rule Assistant & Optional Advanced Blueprint View** (`harness/build/phase-11-assistant-keyring.md`)
+    - Objective: Connect Rust `reqwest` LLM assistant with OS keyring API-key storage (`keyring`), approval-gated rule previews, and an optional collapsible Blueprint graph view.
+    - Status: `In Progress` (`llm.rs` OS keyring + string-safe JSON + pre-preview validation wired to Assistant drawer; pending local `cargo test`)
+13. **Phase 12 — Standalone Windows Installer Packaging & Verification Gate** (`harness/build/phase-12-windows-packaging-and-tests.md`)
+    - Objective: Package a Python-free single Windows `.exe` / `.msi` installer via Tauri bundler and complete end-to-end verification against `io_simulator`.
+    - Status: `In Progress` (Rust E2E integration tests, Python cross-layer contract tests & Windows NSIS/MSI release script added; pending local Windows `cargo test` + `tauri build`)

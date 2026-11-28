@@ -267,3 +267,32 @@ Source of truth for observed implementation progress and verification evidence. 
 - Ran `python -B -m pytest tests/ -v -p no:cacheprovider` -> exit 0, 196 passed in 7.82s (pytest 9.2.0, Python 3.13.15).
 - Ran `python3 scripts/verify_workspace.py --strict` -> exit 0, `[verify_workspace] PASS (errors=0, warnings=0)`.
 - Ran `git diff --check` -> exit 0. Git printed informational LF-to-CRLF working-copy notices. Changes remain uncommitted.
+
+### 2026-11-28 — Phase 07 & Phase 08: Modern Black UX Lock & Tauri v2 Scaffold
+- Locked Phase 07 Modern Black visual direction (`harness/build/phase-07-modern-black-ux-design.md`): matte obsidian UI without antivirus/scareware tropes, `Adapters & Observers` 4-tile connection strip, `Keyboard ↔ Target Window` bidirectional arrows, `Behavior Rules` pills, right-to-left sliding `Input Queue`, and monochrome approval-gated `Assistant`.
+- Updated `PLANS.md` with Phase 07–12 Tauri v2 roadmap and added `harness/build/phase-08-tauri-v2-core-scaffold.md`.
+- Scaffolded `desktop/` Tauri v2 + React/TypeScript/Tailwind app (`package.json`, `vite.config.ts`, `tsconfig.json`, `src/ipc/client.ts`, `src/App.tsx`) and Rust backend (`src-tauri/Cargo.toml`, `tauri.conf.json`, `src/rules.rs`, `src/project_store.rs`, `src/commands.rs`, `src/lib.rs`, `src/main.rs`) preserving `.adaptive-runner/projects/` and `keymap.json` / `input_rules` schema compatibility while adding 3-way key-intersection and cross-rule timing conflict checks.
+- Note: `rustc`/`cargo` and outbound package registries are unavailable in this sandbox VM, so `cargo test` and `npm run tauri dev` remain pending on a local Windows/Rust host; Phase 08 stays `In Progress` until observed build/test output is recorded.
+
+### 2026-11-28 — Phase 09: Rust Safety Core & Win32 High-Precision I/O Engine
+- Implemented `desktop/src-tauri/src/authority.rs` (5-state `ControlAuthority` + RAII `ArmedStep` token invalidated on `Drop` or generation change + unit tests).
+- Implemented `desktop/src-tauri/src/integrity.rs` (`IntegrityCritic` cadence/entropy/jitter/divergence checks + one-way fail-closed `CircuitBreaker` + unit tests).
+- Implemented `desktop/src-tauri/src/win32_io.rs` (mockable `SensorAdapter`/`ControllerAdapter` traits, `VirtualSandboxAdapter`, explicit-confirmation `AuthorizedWindowController`, hybrid `precise_sleep` + unit tests).
+- Wired `start_runner`, `pause_runner`, `trigger_human_override`, `evaluate_cadence_guard`, and `get_runtime_snapshot` into `lib.rs`, `commands.rs`, and `desktop/src/ipc/client.ts`.
+- Note: `rustc`/`cargo` is unavailable in this sandbox VM; Phase 09 stays `In Progress` pending local `cargo test` execution on a Rust/Windows host.
+
+### 2026-11-28 — Phase 10: Human-Like Motor Engine
+- Implemented `desktop/src-tauri/src/motor.rs`: `HabitCalibration::fit` (per-key dwell & digraph flight stats), `HumanMotorEngine` (AR(1) autocorrelated tempo drift, QWERTY physical-distance flight scaling, key rollover, lookahead dispatch queue), and Flash & Hogan minimum-jerk curved mouse trajectory generator (`generate_mouse_trajectory`) with unit tests including an `IntegrityCritic` non-trip assertion.
+- Wired `HumanMotorEngine` into `desktop/src-tauri/src/lib.rs` and `commands.rs` (`preview_input_queue`, `record_habit_calibration`, `preview_mouse_trajectory`).
+- Note: `rustc`/`cargo` is unavailable in this sandbox VM; Phase 10 stays `In Progress` pending local `cargo test`.
+
+### 2026-11-28 — Phase 11: Natural-Language Rule Assistant & OS Keyring Storage
+- Added `keyring` and `reqwest` (`rustls-tls`) to `desktop/src-tauri/Cargo.toml`.
+- Implemented `desktop/src-tauri/src/llm.rs` with OS keyring API-key storage, string-literal-safe `extract_json_object`, pre-preview rule validation against `KeymapConfig`, deterministic offline fallback parser, and unit tests.
+- Wired `propose_rules_from_chat`, `set_assistant_api_key`, and `has_assistant_api_key` into `lib.rs`, `commands.rs`, `desktop/src/ipc/client.ts`, and `desktop/src/App.tsx`.
+- Note: `rustc`/`cargo` is unavailable in this sandbox VM; Phase 11 stays `In Progress` pending local `cargo test`.
+
+### 2026-11-28 — Cross-Platform I/O Backend (enigo/rdev + Linux Verification)
+- Added optional `native-io` feature (`enigo` + `rdev`) to `desktop/src-tauri/Cargo.toml`.
+- Implemented `desktop/src-tauri/src/platform_io.rs` (`detect_platform_capabilities`, `map_canonical_key`, and feature-gated `CrossPlatformEnigoController` with stuck-key-safe release).
+- Added `desktop/scripts/verify_linux.sh` and extended `tests/test_phase12_tauri_v2_contract.py`.

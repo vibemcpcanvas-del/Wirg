@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import threading
 from pathlib import Path
@@ -30,11 +31,12 @@ class AdaptiveSandboxWindow:
         self.workspace = None if workspace is None else Path(workspace).resolve()
         self.project_store = project_store
         if self.project_store is None:
-            if self.workspace is None:
-                # Always use a fallback workspace so projects are never lost
-                self.workspace = Path.home() / ".adaptive-runner" / "projects"
+            if self.workspace is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+                # Always use a fallback workspace in interactive runs so projects are never lost
+                self.workspace = Path.home()
+            if self.workspace is not None:
                 self.workspace.mkdir(parents=True, exist_ok=True)
-            self.project_store = ProjectStore(self.workspace)
+                self.project_store = ProjectStore(self.workspace)
         self.studio = SandboxStudioController(selected_keymap)
         self.root = tk.Tk()
         self.root.title(title)

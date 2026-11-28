@@ -1,0 +1,31 @@
+[package]
+name = "adaptive-runner-desktop"
+version = "0.2.0"
+description = "Adaptive Runner v2 — Modern Black Tauri v2 Consumer Desktop App"
+edition = "2021"
+
+[lib]
+name = "adaptive_runner_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+# Enable live cross-platform OS input injection & human-override hook (Linux X11/uinput, Windows SendInput, macOS CGEvent).
+native-io = ["dep:enigo", "dep:rdev"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+keyring = "3"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+enigo = { version = "0.2", optional = true }
+rdev = { version = "0.5", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

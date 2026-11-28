@@ -14,5 +14,9 @@ __pycache__/
 .subagents/
 /build/
 /dist/
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
 tmp/
 .system_generated/
