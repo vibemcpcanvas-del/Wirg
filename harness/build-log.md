@@ -339,3 +339,11 @@ Source of truth for observed implementation progress and verification evidence. 
 - `python3 scripts/verify_workspace.py --strict` -> exit `0`; `[verify_workspace] PASS (errors=0, warnings=0)`.
 - `git diff --check` -> exit `0`; LF→CRLF working-copy 안내만 출력했다.
 - 모든 회귀 테스트는 Virtual Sandbox, 주입 가능한 adapter/opener, 또는 순수 상태 테스트 경계에서 실행했으며 live unmocked Win32 keyboard/mouse injection은 실행하지 않았다. 변경 사항은 commit/push하지 않았다.
+
+### 2026-11-29 — Non-Windows native-io error conversion fix
+
+- Fixed `desktop/src-tauri/src/runner.rs` so the non-Windows `native-io` controller construction converts its error explicitly to `IoError::InjectionFailed`, resolving the `error[E0277]` branch mismatch.
+- `cargo test` -> exit `0`; Rust lib `52 passed`, E2E `5 passed`, doc-tests `0 passed`, `0 failed`.
+- `cargo check --no-default-features` -> exit `0`; `Finished dev profile`.
+- `python3 scripts/verify_workspace.py --strict` -> exit `0`; `[verify_workspace] PASS (errors=0, warnings=0)`.
+- `git diff --check` -> exit `0`; LF→CRLF working-copy 안내만 출력했다.

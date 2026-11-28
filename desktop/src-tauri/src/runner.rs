@@ -955,9 +955,10 @@ impl RunnerRuntime {
                     }
                     #[cfg(all(not(target_os = "windows"), feature = "native-io"))]
                     {
-                        let controller = crate::platform_io::native_enigo::CrossPlatformEnigoController::new()
-                            .map_err(IoError::InjectionFailed)?;
-                        controller.dispatch(&action, &step)
+                        match crate::platform_io::native_enigo::CrossPlatformEnigoController::new() {
+                            Ok(controller) => controller.dispatch(&action, &step),
+                            Err(err) => Err(IoError::InjectionFailed(err)),
+                        }
                     }
                     #[cfg(all(not(target_os = "windows"), not(feature = "native-io")))]
                     {
