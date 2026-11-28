@@ -9,7 +9,7 @@ name = "adaptive_runner_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = []
+default = ["native-io"]
 # Enable live cross-platform OS input injection & human-override hook (Linux X11/uinput, Windows SendInput, macOS CGEvent).
 native-io = ["dep:enigo", "dep:rdev"]
 

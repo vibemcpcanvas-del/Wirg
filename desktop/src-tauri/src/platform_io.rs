@@ -1,9 +1,12 @@
 //! Cross-platform OS input backend (`enigo` + `rdev`) behind the `native-io` feature gate,
 //! plus runtime platform capability detection for Linux, Windows, and macOS.
 
-use crate::authority::ArmedStep;
 use crate::rules::normalize_key_name;
-use crate::win32_io::{ActionKind, ControllerAdapter, IoError, KinematicAction};
+use crate::win32_io::IoError;
+#[cfg(feature = "native-io")]
+use crate::authority::ArmedStep;
+#[cfg(feature = "native-io")]
+use crate::win32_io::{ActionKind, ControllerAdapter, KinematicAction};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::Path;

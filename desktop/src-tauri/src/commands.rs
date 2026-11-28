@@ -1,26 +1,27 @@
 //! Typed Tauri v2 IPC commands exposed to the Modern Black React frontend.
 
-use crate::authority::{AuthorityState, ControlAuthority};
-use crate::integrity::{CircuitBreaker, IntegrityCritic, IntegrityReport, IntegrityTelemetry};
-use crate::motor::{
-    HabitCalibration, HumanMotorEngine, KeystrokeSample, PlannedKeyEvent, PointerStep,
+use crate::authority::AuthorityState;
+use crate::integrity::{IntegrityReport, IntegrityTelemetry};
+use crate::llm::{
+    load_api_key_with_workspace, propose_rules_with_options, save_api_key, AssistantProposal,
+    AssistantStatus, DEFAULT_MODEL, SUPPORTED_MODELS,
 };
-use crate::project_store::{Project, ProjectStore};
+use crate::motor::{HabitCalibration, KeystrokeSample, PlannedKeyEvent, PointerStep};
+use crate::project_store::{Project, ProjectSettings, ProjectStore};
 use crate::rules::InputRule;
-use crate::win32_io::VirtualSandboxAdapter;
+use crate::runner::{ExecutedKeyEvent, RunnerRuntime, TargetMode};
+use crate::win32_io::{enumerate_target_windows, WindowTarget};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 pub struct AppState {
     pub workspace: PathBuf,
-    pub authority: ControlAuthority,
-    pub breaker: CircuitBreaker,
-    pub critic: IntegrityCritic,
-    pub sandbox: VirtualSandboxAdapter,
-    pub motor: Mutex<HumanMotorEngine>,
+    pub runtime: Arc<RunnerRuntime>,
+    pub selected_model: Mutex<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,9 +36,15 @@ pub struct AdapterStatusItem {
 pub struct RuntimeSnapshot {
     pub authority_state: String,
     pub active: bool,
+    pub waiting_for_focus: bool,
+    pub status_detail: String,
     pub breaker_tripped: bool,
     pub breaker_reason: String,
     pub dispatched_count: usize,
+    pub target_mode: TargetMode,
+    pub target_window: String,
+    pub target_confirmed: bool,
+    pub recent_events: Vec<ExecutedKeyEvent>,
 }
 
 fn store(state: &State<'_, AppState>) -> ProjectStore {
@@ -61,28 +68,69 @@ fn authority_label(state: AuthorityState) -> &'static str {
     }
 }
 
-fn snapshot(state: &State<'_, AppState>) -> RuntimeSnapshot {
-    let auth_state = state.authority.state();
-    let tripped = state.breaker.is_tripped();
+fn apply_project_to_runtime(state: &State<'_, AppState>, project: &Project) {
+    state.runtime.update_keymap(project.keymap_data.clone());
+    let mode = if project.settings.target_mode == "windows" {
+        TargetMode::Windows
+    } else {
+        TargetMode::Virtual
+    };
+    let title = if project.settings.target_window.trim().is_empty() {
+        "Sandbox (Virtual)".to_string()
+    } else {
+        project.settings.target_window.clone()
+    };
+    // Always reset confirmation to false on project switch when targeting a real OS window.
+    let confirmed = mode == TargetMode::Virtual;
+    let _ = state.runtime.configure_target(mode, title, confirmed);
+    if !project.settings.assistant_model.trim().is_empty() {
+        *state
+            .selected_model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = project.settings.assistant_model.clone();
+    }
+}
+
+pub fn build_snapshot(runtime: &RunnerRuntime) -> RuntimeSnapshot {
+    let auth_state = runtime.authority.state();
+    let tripped = runtime.breaker.is_tripped();
+    let target = runtime.target_snapshot();
+    let recent_events = runtime.recent_event_list();
+    let total_dispatched = if target.mode == TargetMode::Virtual {
+        runtime.sandbox.dispatched_actions().len()
+    } else {
+        recent_events.len()
+    };
     RuntimeSnapshot {
         authority_state: authority_label(auth_state).into(),
         active: auth_state == AuthorityState::Armed && !tripped,
+        waiting_for_focus: runtime
+            .waiting_for_focus
+            .load(std::sync::atomic::Ordering::Acquire),
+        status_detail: runtime.status_detail(),
         breaker_tripped: tripped,
-        breaker_reason: state.breaker.reason(),
-        dispatched_count: state.sandbox.dispatched_actions().len(),
+        breaker_reason: runtime.breaker.reason(),
+        dispatched_count: total_dispatched,
+        target_mode: target.mode,
+        target_window: target.title,
+        target_confirmed: target.confirmed,
+        recent_events,
     }
 }
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
     let ps = store(&state);
-    let _ = ps.ensure_default().map_err(|e| e.to_string())?;
+    let active = ps.ensure_default().map_err(|e| e.to_string())?;
+    apply_project_to_runtime(&state, &active);
     ps.list_projects().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn get_active_project(state: State<'_, AppState>) -> Result<Project, String> {
-    store(&state).ensure_default().map_err(|e| e.to_string())
+    let active = store(&state).ensure_default().map_err(|e| e.to_string())?;
+    apply_project_to_runtime(&state, &active);
+    Ok(active)
 }
 
 #[tauri::command]
@@ -95,6 +143,7 @@ pub fn create_project(state: State<'_, AppState>, title: String) -> Result<Proje
     let project = ps.create_project(trimmed).map_err(|e| e.to_string())?;
     ps.set_active(&project.meta.project_id)
         .map_err(|e| e.to_string())?;
+    apply_project_to_runtime(&state, &project);
     Ok(project)
 }
 
@@ -106,6 +155,84 @@ pub fn set_active_project(
     let ps = store(&state);
     let project = ps.load_project(&project_id).map_err(|e| e.to_string())?;
     ps.set_active(&project_id).map_err(|e| e.to_string())?;
+    apply_project_to_runtime(&state, &project);
+    Ok(project)
+}
+
+#[tauri::command]
+pub fn rename_project(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+) -> Result<Project, String> {
+    store(&state)
+        .rename_project(&project_id, &title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_project(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<Project>, String> {
+    let ps = store(&state);
+    let next_active = ps.delete_project(&project_id).map_err(|e| e.to_string())?;
+    apply_project_to_runtime(&state, &next_active);
+    ps.list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_project(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: Option<String>,
+    rules: Option<Vec<InputRule>>,
+    chat_history: Option<Vec<Value>>,
+    settings: Option<ProjectSettings>,
+) -> Result<Project, String> {
+    let ps = store(&state);
+    let mut project = ps.load_project(&project_id).map_err(|e| e.to_string())?;
+    if let Some(new_title) = title {
+        let trimmed = new_title.trim();
+        if !trimmed.is_empty() {
+            project.meta.title = trimmed.to_string();
+        }
+    }
+    if let Some(new_rules) = rules {
+        project.keymap_data.input_rules = new_rules;
+    }
+    if let Some(new_chat) = chat_history {
+        project.chat_history = new_chat;
+    }
+    if let Some(new_settings) = settings {
+        project.settings = new_settings;
+    }
+    ps.save_project(&project).map_err(|e| e.to_string())?;
+    if ps.active_project_id().as_deref() == Some(project_id.as_str()) {
+        state.runtime.update_keymap(project.keymap_data.clone());
+    }
+    Ok(project)
+}
+
+#[tauri::command]
+pub fn export_project_json(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<String, String> {
+    store(&state)
+        .export_project_json(&project_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_project_json(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<Project, String> {
+    let project = store(&state)
+        .import_project_json(&raw_json)
+        .map_err(|e| e.to_string())?;
+    apply_project_to_runtime(&state, &project);
     Ok(project)
 }
 
@@ -120,32 +247,75 @@ pub fn save_project_rules(
     project.keymap_data.input_rules = rules;
     project
         .keymap_data
-        .normalize_and_validate()
+        .normalize_and_validate_studio_lanes()
         .map_err(|e| e.to_string())?;
+    ps.save_project(&project).map_err(|e| e.to_string())?;
+    if ps.active_project_id().as_deref() == Some(project_id.as_str()) {
+        state.runtime.update_keymap(project.keymap_data.clone());
+    }
+    Ok(project)
+}
+
+#[tauri::command]
+pub fn save_project_chat(
+    state: State<'_, AppState>,
+    project_id: String,
+    chat_history: Vec<Value>,
+) -> Result<Project, String> {
+    let ps = store(&state);
+    let mut project = ps.load_project(&project_id).map_err(|e| e.to_string())?;
+    project.chat_history = chat_history;
     ps.save_project(&project).map_err(|e| e.to_string())?;
     Ok(project)
 }
 
 #[tauri::command]
-pub fn start_runner(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
-    state.breaker.reset();
-    if state.authority.state() != AuthorityState::Armed {
-        state.authority.fail_closed();
-        state.authority.arm().map_err(|e| e.to_string())?;
+pub fn enumerate_windows() -> Vec<WindowTarget> {
+    enumerate_target_windows()
+}
+
+#[tauri::command]
+pub fn configure_target(
+    state: State<'_, AppState>,
+    mode: TargetMode,
+    title: String,
+    confirmed: bool,
+) -> Result<RuntimeSnapshot, String> {
+    let sel = state
+        .runtime
+        .configure_target(mode.clone(), title.clone(), confirmed)?;
+    // Persist target selection into active project's settings slot.
+    let ps = store(&state);
+    if let Ok(mut active) = ps.ensure_default() {
+        active.settings.target_mode = if sel.mode == TargetMode::Windows {
+            "windows".into()
+        } else {
+            "virtual".into()
+        };
+        active.settings.target_window = sel.title;
+        let _ = ps.save_project(&active);
     }
-    Ok(snapshot(&state))
+    Ok(build_snapshot(&state.runtime))
+}
+
+#[tauri::command]
+pub fn start_runner(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
+    let active = store(&state).ensure_default().map_err(|e| e.to_string())?;
+    state.runtime.update_keymap(active.keymap_data);
+    state.runtime.start()?;
+    Ok(build_snapshot(&state.runtime))
 }
 
 #[tauri::command]
 pub fn pause_runner(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
-    state.authority.fail_closed();
-    Ok(snapshot(&state))
+    state.runtime.pause();
+    Ok(build_snapshot(&state.runtime))
 }
 
 #[tauri::command]
 pub fn trigger_human_override(state: State<'_, AppState>) -> RuntimeSnapshot {
-    state.authority.human_input(now_seconds());
-    snapshot(&state)
+    state.runtime.authority.human_input(now_seconds());
+    build_snapshot(&state.runtime)
 }
 
 #[tauri::command]
@@ -153,36 +323,55 @@ pub fn evaluate_cadence_guard(
     state: State<'_, AppState>,
     telemetry: IntegrityTelemetry,
 ) -> IntegrityReport {
-    let report = state.critic.analyze(&telemetry);
+    let report = state.runtime.critic.analyze(&telemetry);
     if report.trip {
-        state.breaker.trip(report.reasons.join(", "));
-        state.authority.fail_closed();
+        state.runtime.breaker.trip(report.reasons.join(", "));
+        state.runtime.authority.fail_closed();
     }
     report
 }
 
 #[tauri::command]
 pub fn get_runtime_snapshot(state: State<'_, AppState>) -> RuntimeSnapshot {
-    state.authority.advance(now_seconds());
-    snapshot(&state)
+    state.runtime.authority.advance(now_seconds());
+    build_snapshot(&state.runtime)
 }
 
 #[tauri::command]
 pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> {
-    let snap = snapshot(&state);
+    let snap = build_snapshot(&state.runtime);
+    let target = state.runtime.target_snapshot();
     let cadence_detail = if snap.breaker_tripped {
         format!("Tripped · {}", snap.breaker_reason)
+    } else if snap.waiting_for_focus {
+        format!("Focus Wait · {}", target.title)
     } else if snap.active {
         "Active · Fail-Closed".into()
     } else {
         "Standby · Fail-Closed".into()
     };
+    let controller_detail = if target.mode == TargetMode::Windows {
+        if target.confirmed {
+            format!("Armed · {}", target.title)
+        } else {
+            format!("Unconfirmed · {}", target.title)
+        }
+    } else {
+        format!(
+            "Sandbox · {}",
+            crate::platform_io::detect_platform_capabilities().recommended_backend
+        )
+    };
     vec![
         AdapterStatusItem {
             id: "visual_observer".into(),
             label: "Visual Observer".into(),
-            detail: "Active · Focus & Bounds".into(),
-            connected: true,
+            detail: if snap.waiting_for_focus {
+                format!("Waiting focus: {}", target.title)
+            } else {
+                "Active · Focus & Bounds".into()
+            },
+            connected: !snap.waiting_for_focus,
         },
         AdapterStatusItem {
             id: "sensor_hook".into(),
@@ -190,15 +379,15 @@ pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> 
             detail: if snap.authority_state == "human_takeover" {
                 "Override · Human Active".into()
             } else {
-                "Connected · Input Watch".into()
+                "Connected · Global Hotkeys & Input".into()
             },
             connected: true,
         },
         AdapterStatusItem {
             id: "controller_adapter".into(),
             label: "Controller Adapter".into(),
-            detail: format!("Linked · {}", crate::platform_io::detect_platform_capabilities().recommended_backend),
-            connected: true,
+            detail: controller_detail,
+            connected: target.mode == TargetMode::Virtual || target.confirmed,
         },
         AdapterStatusItem {
             id: "cadence_monitor".into(),
@@ -223,7 +412,14 @@ pub fn preview_input_queue(
         .iter()
         .flat_map(|r| r.keys.iter().cloned())
         .collect();
-    let mut motor = state.motor.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut motor = state
+        .runtime
+        .motor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     Ok(motor.build_dispatch_queue(&keys, 5))
 }
 
@@ -233,7 +429,11 @@ pub fn record_habit_calibration(
     samples: Vec<KeystrokeSample>,
 ) -> Result<HabitCalibration, String> {
     let calibration = HabitCalibration::fit(&samples)?;
-    let mut motor = state.motor.lock().unwrap_or_else(|e| e.into_inner());
+    let mut motor = state
+        .runtime
+        .motor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     motor.update_calibration(calibration.clone());
     Ok(calibration)
 }
@@ -245,7 +445,11 @@ pub fn preview_mouse_trajectory(
     target_dy: i32,
     duration_ms: u32,
 ) -> Vec<PointerStep> {
-    let mut motor = state.motor.lock().unwrap_or_else(|e| e.into_inner());
+    let mut motor = state
+        .runtime
+        .motor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     motor.generate_mouse_trajectory(target_dx, target_dy, duration_ms)
 }
 
@@ -254,24 +458,93 @@ pub fn propose_rules_from_chat(
     state: State<'_, AppState>,
     project_id: String,
     prompt: String,
-) -> Result<crate::llm::AssistantProposal, String> {
+    model: Option<String>,
+) -> Result<AssistantProposal, String> {
     let project = store(&state)
         .load_project(&project_id)
         .map_err(|e| e.to_string())?;
-    crate::llm::propose_rules(&prompt, &project.keymap_data).map_err(|e| e.to_string())
+    let selected_model = model.unwrap_or_else(|| {
+        state
+            .selected_model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    });
+    let history: Vec<(String, String)> = project
+        .chat_history
+        .iter()
+        .filter_map(|item| {
+            let role = item.get("role")?.as_str()?.to_string();
+            let text = item
+                .get("text")
+                .or_else(|| item.get("content"))?
+                .as_str()?
+                .to_string();
+            Some((role, text))
+        })
+        .collect();
+    propose_rules_with_options(
+        &prompt,
+        &project.keymap_data,
+        Some(&selected_model),
+        Some(&state.workspace),
+        &history,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn set_assistant_api_key(api_key: String) -> Result<(), String> {
-    crate::llm::save_api_key(&api_key).map_err(|e| e.to_string())
+    save_api_key(&api_key).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn has_assistant_api_key() -> bool {
-    crate::llm::load_api_key().is_some()
+pub fn has_assistant_api_key(state: State<'_, AppState>) -> bool {
+    load_api_key_with_workspace(Some(&state.workspace)).is_some()
+}
+
+#[tauri::command]
+pub fn get_assistant_status(state: State<'_, AppState>) -> AssistantStatus {
+    let key_info = load_api_key_with_workspace(Some(&state.workspace));
+    AssistantStatus {
+        has_api_key: key_info.is_some(),
+        key_source: key_info.map(|(_, s)| s.to_string()).unwrap_or_else(|| "none".into()),
+        selected_model: state
+            .selected_model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        available_models: SUPPORTED_MODELS.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+#[tauri::command]
+pub fn set_assistant_model(
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<AssistantStatus, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err("모델 이름을 선택해 주세요.".into());
+    }
+    *state
+        .selected_model
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = trimmed.to_string();
+    let ps = store(&state);
+    if let Ok(mut active) = ps.ensure_default() {
+        active.settings.assistant_model = trimmed.to_string();
+        let _ = ps.save_project(&active);
+    }
+    Ok(get_assistant_status(state))
 }
 
 #[tauri::command]
 pub fn get_platform_capabilities() -> crate::platform_io::PlatformCapabilities {
     crate::platform_io::detect_platform_capabilities()
+}
+
+#[allow(dead_code)]
+fn _default_model_check() -> &'static str {
+    DEFAULT_MODEL
 }

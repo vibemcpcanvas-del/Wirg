@@ -59,6 +59,7 @@ class TestTauriV2ContractParity(unittest.TestCase):
 
     def test_rust_core_modules_and_integration_tests_exist(self) -> None:
         required_rs = [
+            "capabilities/default.json",
             "src/lib.rs",
             "src/main.rs",
             "src/rules.rs",
@@ -69,6 +70,7 @@ class TestTauriV2ContractParity(unittest.TestCase):
             "src/platform_io.rs",
             "src/motor.rs",
             "src/llm.rs",
+            "src/runner.rs",
             "src/commands.rs",
             "tests/e2e_safety_and_motor.rs",
         ]

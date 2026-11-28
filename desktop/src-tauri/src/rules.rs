@@ -271,6 +271,81 @@ impl KeymapConfig {
         validate_rule_set_consistency(&self.input_rules)?;
         Ok(())
     }
+
+    /// Consumer-studio validation that automatically adds non-reserved keys to `noise_keys`
+    /// and validates per-key timing conflicts without forbidding independent multi-key rule lanes.
+    pub fn normalize_and_validate_studio_lanes(&mut self) -> Result<(), RuleError> {
+        let expected: BTreeSet<&str> = REQUIRED_ACTIONS.into_iter().collect();
+        let actual: BTreeSet<&str> = self.action_keys.keys().map(String::as_str).collect();
+        if actual != expected {
+            return Err(RuleError::InvalidActionKeys);
+        }
+
+        let mut normalized_actions = BTreeMap::new();
+        for (action, key) in &self.action_keys {
+            normalized_actions.insert(action.clone(), normalize_key_name(key)?);
+        }
+        self.action_keys = normalized_actions;
+
+        if self.noise_keys.is_empty() {
+            return Err(RuleError::EmptyNoiseKeys);
+        }
+        self.noise_keys = self
+            .noise_keys
+            .iter()
+            .map(|key| normalize_key_name(key))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        self.arm_toggle_key = normalize_key_name(&self.arm_toggle_key)?;
+        self.shutdown_key = normalize_key_name(&self.shutdown_key)?;
+        let arm_vk = key_to_vk(&self.arm_toggle_key)?;
+        let shutdown_vk = key_to_vk(&self.shutdown_key)?;
+        if arm_vk == shutdown_vk {
+            return Err(RuleError::DuplicateControlHotkeys);
+        }
+
+        let mut available: BTreeSet<String> = self
+            .action_keys
+            .values()
+            .chain(self.noise_keys.iter())
+            .cloned()
+            .collect();
+
+        for rule in &mut self.input_rules {
+            rule.normalize_and_validate()?;
+            for key in &rule.keys {
+                let vk = key_to_vk(key)?;
+                if vk == arm_vk || vk == shutdown_vk {
+                    return Err(RuleError::ControlHotkeyOverlap);
+                }
+                if available.insert(key.clone()) {
+                    self.noise_keys.push(key.clone());
+                }
+            }
+        }
+
+        // Check per-key timing consistency across rules sharing the same key.
+        let mut min_intervals: HashMap<String, f64> = HashMap::new();
+        let mut refresh_intervals: HashMap<String, f64> = HashMap::new();
+        for rule in &self.input_rules {
+            for key in &rule.keys {
+                let entry = min_intervals.entry(key.clone()).or_insert(0.0);
+                *entry = entry.max(rule.minimum_interval_seconds);
+                if let Some(refresh) = rule.refresh_interval_seconds {
+                    refresh_intervals
+                        .entry(key.clone())
+                        .and_modify(|current| *current = current.min(refresh))
+                        .or_insert(refresh);
+                }
+            }
+        }
+        for (key, refresh) in refresh_intervals {
+            if min_intervals.get(&key).copied().unwrap_or(0.0) > refresh {
+                return Err(RuleError::ConflictingRuleTiming);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Checks multi-rule key intersection and cross-rule timing conflicts for overlapping rules.
