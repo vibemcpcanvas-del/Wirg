@@ -136,10 +136,7 @@ impl ProjectStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file");
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
         let write_result = (|| -> Result<(), StoreError> {
             let mut file = fs::File::create(&tmp_path)?;
@@ -256,12 +253,7 @@ impl ProjectStore {
 
     pub fn create_project(&self, title: &str) -> Result<Project, StoreError> {
         let existing = self.list_projects()?;
-        let next_order = existing
-            .iter()
-            .map(|p| p.meta.order)
-            .max()
-            .unwrap_or(-1)
-            + 1;
+        let next_order = existing.iter().map(|p| p.meta.order).max().unwrap_or(-1) + 1;
         let mut project_id = Uuid::new_v4().to_string()[..8].to_string();
         while self.project_dir(&project_id)?.exists() {
             project_id = Uuid::new_v4().to_string()[..8].to_string();
@@ -415,7 +407,9 @@ mod tests {
         let first = store.ensure_default().unwrap();
         let second = store.create_project("보조 루틴").unwrap();
 
-        let renamed = store.rename_project(&second.meta.project_id, "사냥 루틴").unwrap();
+        let renamed = store
+            .rename_project(&second.meta.project_id, "사냥 루틴")
+            .unwrap();
         assert_eq!(renamed.meta.title, "사냥 루틴");
 
         let new_active = store.delete_project(&second.meta.project_id).unwrap();

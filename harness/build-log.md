@@ -340,6 +340,25 @@ Source of truth for observed implementation progress and verification evidence. 
 - `git diff --check` -> exit `0`; LF→CRLF working-copy 안내만 출력했다.
 - 모든 회귀 테스트는 Virtual Sandbox, 주입 가능한 adapter/opener, 또는 순수 상태 테스트 경계에서 실행했으며 live unmocked Win32 keyboard/mouse injection은 실행하지 않았다. 변경 사항은 commit/push하지 않았다.
 
+### 2026-11-29 — v2.2 + v2.3 통합 구현 (ANSI 104키·물리 좌표 운동학·USB HID 어댑터·Raw Input hDevice 분리)
+- **Part A (v2.2 코어):**
+  - `rules.rs`, `win32_io.rs`, `platform_io.rs`, `adaptive_runner/config.py`, `adaptive_runner/adapters.py`: 표준 ANSI 104키(OEM 기호 11종·넘패드 15종·좌우 수식키 6종) 및 `"CTRL+S"` 등 조합키(Chord) 스태거/역순 해제 지원, Python-Rust 스키마·테스트(`test_phase04_user_keymap.py`) 동기화.
+  - `motor.rs`: 104키 `1u = 19.05mm` 물리 좌표(`PhysicalKeySpec`), `HandZone` / `finger_id` 기반 `same_finger` 롤오버 금지 및 양손 교대 단축, 오른손 키↔마우스 전환 페널티(`hand_transfer_ms`), Fitts's Law `plan_mouse_movement`(+장거리 오버슈트·미세 보정) 및 `lognormal(72ms, 18ms)` 클릭 dwell 구현.
+  - `win32_io.rs`, `runner.rs`: `PointerTarget` (`WindowNormalized`/`WindowClient`/`Relative`) DPI 보정 및 클라이언트 경계 `OutOfTargetBounds` fail-closed 차단; v2.1 잔여 `SafetyGate::Halt` 시 `set_hook_armed(false)` + `breaker.trip()` 동기화 및 비-Windows `CrossPlatformEnigoController` 재사용 적용.
+- **Part B (v2.3 하드웨어 계층):**
+  - `hid_usage.rs`: ANSI 104키 → USB HID Usage Page `0x07` + 수식키 비트마스크 1:1 매핑.
+  - `hid_bridge.rs`: `HidTransport` / `MockSerialTransport`, COBS + CRC-16/CCITT 프레이밍, `KEY_DOWN`(`max_hold_ms` 워치독)/`KEY_UP`/`MOUSE_REL`/`EMERGENCY_RELEASE_ALL`, 링크 단절 시 `HardwareLinkLost` fail-closed.
+  - `raw_input_guard.rs`: `hDevice` 기반 어댑터 자기 출력 vs 외부 물리 장치 사람 입력 분리(모호·미식별 시 `DeviceAttributionUnavailable` fail-closed).
+  - `commands.rs`, `lib.rs`, `desktop/src/ipc/client.ts`, `desktop/src/App.tsx`, `desktop/src/components/AdapterStrip.tsx`, `tests/test_phase12_tauri_v2_contract.py`: 어댑터/Raw Input 상태 UI 반영 및 `hardware-hid` 피처 계약 테스트 반영.
+- **검증 결과 (모두 실측 통과, live unmocked OS 입력 주입 없음):**
+  - `cargo test`: exit `0` (`74 lib + 5 E2E = 79 passed`)
+  - `cargo check --no-default-features`: exit `0`
+  - `npm run build` (`tsc && vite build`): exit `0` (`1581 modules transformed`)
+  - `python -m unittest tests/test_phase12_tauri_v2_contract.py -v`: exit `0` (`7 passed`)
+  - `python -B -m pytest tests/ -q -p no:cacheprovider`: exit `0` (`224 passed`)
+  - `python3 scripts/verify_workspace.py --strict`: exit `0` (`PASS (errors=0, warnings=0)`)
+  - `git diff --check`: exit `0` (LF→CRLF 안내만 출력)
+
 ### 2026-11-29 — Non-Windows native-io error conversion fix
 
 - Fixed `desktop/src-tauri/src/runner.rs` so the non-Windows `native-io` controller construction converts its error explicitly to `IoError::InjectionFailed`, resolving the `error[E0277]` branch mismatch.

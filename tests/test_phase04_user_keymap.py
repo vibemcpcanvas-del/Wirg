@@ -30,6 +30,9 @@ from adaptive_runner.config import (
     key_to_pynput_name,
     key_to_vk,
     load_keymap,
+    key_chord_parts,
+    normalize_key_name,
+    supported_key_names,
 )
 
 
@@ -73,6 +76,36 @@ def test_keymap_normalizes_supported_names_for_win32_and_pynput():
     assert key_to_pynput_name("PAGE_UP") == "page_up"
     assert key_to_pynput_name("A") == "a"
     assert key_to_pynput_name("SPACE") == "space"
+
+
+def test_ansi_104_key_domain_normalizes_oem_numpad_and_side_modifiers():
+    names = set(supported_key_names())
+    expected = {
+        "GRAVE", "MINUS", "EQUAL", "LBRACKET", "RBRACKET", "BACKSLASH", "SEMICOLON",
+        "APOSTROPHE", "COMMA", "PERIOD", "SLASH", "NUMPAD0", "NUMPAD9", "NUMPAD_MUL",
+        "NUMPAD_ADD", "NUMPAD_SUB", "NUMPAD_DEC", "NUMPAD_DIV", "LSHIFT", "RSHIFT",
+        "LCTRL", "RCTRL", "LALT", "RALT", "LWIN", "RWIN", "MENU", "PRINT_SCREEN",
+        "SCROLL_LOCK", "NUM_LOCK", "NUMPAD_ENTER",
+    }
+    assert expected <= names
+    assert normalize_key_name("-") == "MINUS"
+    assert normalize_key_name("[") == "LBRACKET"
+    assert normalize_key_name("/") == "SLASH"
+    assert key_to_vk("RCTRL") == 0xA3
+    assert key_to_vk("NUMPAD_DIV") == 0x6F
+
+
+def test_chord_normalization_and_control_overlap_validation():
+    assert normalize_key_name(" shift + s ") == "SHIFT+s"
+    assert key_chord_parts("s+ctrl") == ("CTRL", "s")
+    keymap = _custom_keymap(action_keys={**ACTION_KEYS, "BATTERY": "CTRL+S"})
+    assert keymap.action_keys["BATTERY"] == "CTRL+s"
+    assert keymap.action_vks["BATTERY"] == ord("S")
+    with pytest.raises(ValueError, match="overlap"):
+        _custom_keymap(
+            action_keys={**ACTION_KEYS, "BATTERY": "CTRL+S"},
+            arm_toggle_key="CTRL",
+        )
 
 
 def test_json_keymap_loads_and_normalizes_custom_configuration(tmp_path):
@@ -179,6 +212,30 @@ def test_win32_controller_dispatches_custom_action_and_noise_keys():
     ]
 
 
+def test_win32_controller_dispatches_chord_with_stagger_and_release_order():
+    class Api:
+        def __init__(self):
+            self.calls = []
+
+        def foreground_title(self):
+            return "Test Window"
+
+        def key(self, key, pressed, marker):
+            self.calls.append((key, pressed))
+
+        def move(self, *_args):
+            raise AssertionError("pointer dispatch was not expected")
+
+    api = Api()
+    keymap = _custom_keymap(action_keys={**ACTION_KEYS, "BATTERY": "CTRL+S"})
+    controller = Win32ControllerAdapter(api, "Test Window", sleeper=lambda _delay: None, keymap=keymap)
+    authority = ControlAuthority(lambda: 1.0)
+    authority.arm()
+    with authority.authorized_step() as token:
+        controller.dispatch(KinematicAction("BATTERY", "key", 0.01, 0.1), token)
+    assert api.calls == [("CTRL", True), ("s", True), ("s", False), ("CTRL", False)]
+
+
 def test_pynput_controller_translates_custom_action_with_mocked_controller():
     class Controller:
         def __init__(self):
@@ -212,6 +269,35 @@ def test_pynput_controller_translates_custom_action_with_mocked_controller():
     assert fake_controller.calls == [
         ("press", page_up), ("release", page_up),
         ("press", f3), ("release", f3),
+    ]
+
+
+def test_pynput_controller_dispatches_chord_as_separate_mocked_keys():
+    class Controller:
+        def __init__(self):
+            self.calls = []
+
+        def press(self, key):
+            self.calls.append(("press", key))
+
+        def release(self, key):
+            self.calls.append(("release", key))
+
+    ctrl = object()
+    fake_controller = Controller()
+    keymap = _custom_keymap(action_keys={**ACTION_KEYS, "BATTERY": "CTRL+S"})
+    adapter = PynputControllerAdapter(
+        controller=fake_controller,
+        keyboard_module=SimpleNamespace(Key=SimpleNamespace(ctrl=ctrl)),
+        sleeper=lambda _delay: None,
+        keymap=keymap,
+    )
+    authority = ControlAuthority(lambda: 1.0)
+    authority.arm()
+    with authority.authorized_step() as token:
+        adapter.dispatch("BATTERY", token)
+    assert fake_controller.calls == [
+        ("press", ctrl), ("press", "s"), ("release", "s"), ("release", ctrl),
     ]
 
 

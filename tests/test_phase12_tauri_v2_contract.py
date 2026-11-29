@@ -68,6 +68,9 @@ class TestTauriV2ContractParity(unittest.TestCase):
             "src/integrity.rs",
             "src/win32_io.rs",
             "src/platform_io.rs",
+            "src/hid_usage.rs",
+            "src/hid_bridge.rs",
+            "src/raw_input_guard.rs",
             "src/motor.rs",
             "src/llm.rs",
             "src/runner.rs",
@@ -98,6 +101,8 @@ class TestTauriV2ContractParity(unittest.TestCase):
         self.assertIn("native-io", cargo.get("features", {}))
         self.assertIn("dep:enigo", cargo["features"]["native-io"])
         self.assertIn("dep:rdev", cargo["features"]["native-io"])
+        self.assertIn("hardware-hid", cargo.get("features", {}))
+        self.assertIn("dep:serialport", cargo["features"]["hardware-hid"])
         linux_script = (DESKTOP / "scripts/verify_linux.sh").read_text(encoding="utf-8")
         self.assertIn("cargo test", linux_script)
         self.assertIn("--features native-io", linux_script)

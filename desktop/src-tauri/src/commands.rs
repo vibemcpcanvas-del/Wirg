@@ -34,6 +34,13 @@ pub struct AdapterStatusItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HidSerialPortItem {
+    pub port_name: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSnapshot {
     pub authority_state: String,
     pub active: bool,
@@ -367,6 +374,7 @@ pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> 
             crate::platform_io::detect_platform_capabilities().recommended_backend
         )
     };
+    let hid_status = state.runtime.hid_link_status();
     vec![
         AdapterStatusItem {
             id: "visual_observer".into(),
@@ -399,12 +407,78 @@ pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> 
             connected: target.mode == TargetMode::Virtual || target.confirmed,
         },
         AdapterStatusItem {
+            id: "hardware_hid".into(),
+            label: "USB HID Adapter".into(),
+            detail: hid_status.detail,
+            connected: hid_status.connected,
+        },
+        AdapterStatusItem {
             id: "cadence_monitor".into(),
             label: "Cadence Monitor".into(),
             detail: cadence_detail,
             connected: snap.active && !snap.breaker_tripped,
         },
     ]
+}
+
+#[tauri::command]
+pub fn get_hid_serial_ports() -> Vec<HidSerialPortItem> {
+    #[cfg(feature = "hardware-hid")]
+    {
+        return crate::hid_bridge::available_usb_serial_ports()
+            .into_iter()
+            .map(|(port_name, vendor_id, product_id)| HidSerialPortItem {
+                port_name,
+                vendor_id,
+                product_id,
+            })
+            .collect();
+    }
+    #[cfg(not(feature = "hardware-hid"))]
+    Vec::new()
+}
+
+#[tauri::command]
+pub fn connect_hid_adapter(
+    state: State<'_, AppState>,
+    port_name: String,
+) -> Result<String, String> {
+    #[cfg(all(target_os = "windows", feature = "hardware-hid"))]
+    {
+        let (selected_port, vendor_id, product_id) =
+            crate::hid_bridge::available_usb_serial_ports()
+                .into_iter()
+                .find(|(name, _, _)| name == &port_name)
+                .ok_or_else(|| format!("USB serial port is unavailable: {port_name}"))?;
+        let transport = crate::hid_bridge::SerialPortTransport::open(&selected_port, 115_200)?;
+        let adapter = Arc::new(crate::hid_bridge::SerialHidControllerAdapter::with_motor(
+            transport,
+            state.runtime.authority.clone(),
+            state.runtime.breaker.clone(),
+            Arc::clone(&state.runtime.motor),
+        ));
+        let devices = crate::raw_input_guard::enumerate_raw_input_devices()
+            .map_err(|error| error.to_string())?;
+        let guard = crate::raw_input_guard::RawInputGuard::for_usb_identity(
+            &devices, vendor_id, product_id,
+        )
+        .map_err(|error| error.to_string())?;
+        state.runtime.attach_hid_controller(adapter, guard)?;
+        return Ok(format!(
+            "Connected · {selected_port} · VID_{vendor_id:04X} PID_{product_id:04X}"
+        ));
+    }
+    #[cfg(not(all(target_os = "windows", feature = "hardware-hid")))]
+    {
+        let _ = (state, port_name);
+        Err("USB HID device attribution requires Windows Raw Input and hardware-hid support".into())
+    }
+}
+
+#[tauri::command]
+pub fn disconnect_hid_adapter(state: State<'_, AppState>) -> Result<(), String> {
+    state.runtime.detach_hid_controller();
+    Ok(())
 }
 
 #[tauri::command]
@@ -517,7 +591,9 @@ pub fn get_assistant_status(state: State<'_, AppState>) -> AssistantStatus {
     let key_info = load_api_key_with_workspace(Some(&state.workspace));
     AssistantStatus {
         has_api_key: key_info.is_some(),
-        key_source: key_info.map(|(_, s)| s.to_string()).unwrap_or_else(|| "none".into()),
+        key_source: key_info
+            .map(|(_, s)| s.to_string())
+            .unwrap_or_else(|| "none".into()),
         selected_model: state
             .selected_model
             .lock()

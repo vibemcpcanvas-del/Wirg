@@ -103,6 +103,12 @@ export interface AdapterStatusItem {
   connected: boolean;
 }
 
+export interface HidSerialPortItem {
+  port_name: string;
+  vendor_id: number;
+  product_id: number;
+}
+
 export interface QueuedInputItem {
   id: string;
   key: string;
@@ -399,6 +405,7 @@ export async function getAdapterStatus(): Promise<AdapterStatusItem[]> {
       { id: "visual_observer", label: "Visual Observer", detail: "Active · Focus & Bounds", connected: true },
       { id: "sensor_hook", label: "Sensor Hook", detail: "Connected · Global Hotkeys & Input", connected: true },
       { id: "controller_adapter", label: "Controller Adapter", detail: "Sandbox · Virtual", connected: true },
+      { id: "hardware_hid", label: "USB HID Adapter", detail: "Not connected", connected: false },
       {
         id: "cadence_monitor",
         label: "Cadence Monitor",
@@ -408,6 +415,21 @@ export async function getAdapterStatus(): Promise<AdapterStatusItem[]> {
     ];
   }
   return invoke<AdapterStatusItem[]>("get_adapter_status");
+}
+
+export async function getHidSerialPorts(): Promise<HidSerialPortItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HidSerialPortItem[]>("get_hid_serial_ports");
+}
+
+export async function connectHidAdapter(portName: string): Promise<string> {
+  if (!isTauriRuntime()) throw new Error("USB HID connection is available in the desktop runtime");
+  return invoke<string>("connect_hid_adapter", { portName });
+}
+
+export async function disconnectHidAdapter(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("disconnect_hid_adapter");
 }
 
 export async function previewInputQueue(projectId: string): Promise<QueuedInputItem[]> {

@@ -20,6 +20,7 @@ from .config import (
     ACTIONS,
     KeymapConfig,
     default_keymap,
+    key_chord_parts,
     key_to_pynput_name,
     key_to_vk,
     normalize_key_name,
@@ -183,15 +184,29 @@ class Win32HookError(RuntimeError):
 _EXTENDED_KEY_NAMES = frozenset({
     "LEFT", "RIGHT", "UP", "DOWN", "HOME", "END",
     "PAGE_UP", "PAGE_DOWN", "INSERT", "DELETE",
+    "RCTRL", "RALT", "LWIN", "RWIN", "MENU", "PRINT_SCREEN",
+    "NUMPAD_DIV", "NUMPAD_ENTER",
 })
 _FALLBACK_SCAN_CODES = {
     "ESC": 0x01, "BACKSPACE": 0x0E, "TAB": 0x0F, "ENTER": 0x1C,
     "CTRL": 0x1D, "SHIFT": 0x2A, "ALT": 0x38, "SPACE": 0x39,
+    "LCTRL": 0x1D, "RCTRL": 0x1D, "LSHIFT": 0x2A, "RSHIFT": 0x36,
+    "LALT": 0x38, "RALT": 0x38, "LWIN": 0x5B, "RWIN": 0x5C, "MENU": 0x5D,
     "CAPS_LOCK": 0x3A, "PAUSE": 0x45,
+    "GRAVE": 0x29, "MINUS": 0x0C, "EQUAL": 0x0D, "LBRACKET": 0x1A,
+    "RBRACKET": 0x1B, "BACKSLASH": 0x2B, "SEMICOLON": 0x27, "APOSTROPHE": 0x28,
+    "COMMA": 0x33, "PERIOD": 0x34, "SLASH": 0x35,
+    "PRINT_SCREEN": 0x37, "SCROLL_LOCK": 0x46, "NUM_LOCK": 0x45,
+    "NUMPAD_ENTER": 0x1C, "NUMPAD_DIV": 0x35, "NUMPAD_MUL": 0x37,
+    "NUMPAD_SUB": 0x4A, "NUMPAD_ADD": 0x4E, "NUMPAD_DEC": 0x53,
     "UP": 0x48, "PAGE_UP": 0x49, "LEFT": 0x4B, "RIGHT": 0x4D,
     "HOME": 0x47, "END": 0x4F, "PAGE_DOWN": 0x51,
     "INSERT": 0x52, "DELETE": 0x53, "DOWN": 0x50,
 }
+_FALLBACK_SCAN_CODES.update({
+    f"NUMPAD{digit}": scan
+    for digit, scan in zip(range(10), (0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49))
+})
 _FALLBACK_SCAN_CODES.update({
     key: value for key, value in zip(
         tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
@@ -552,11 +567,14 @@ class Win32ControllerAdapter:
             self._api.move(action.pointer_delta[0], action.pointer_delta[1], marker)
             return
         key_name = _resolve_action_key(action, self.keymap)
-        self._api.key(key_name, True, marker)
-        try:
-            self._sleeper(action.dwell_duration)
-        finally:
-            self._api.key(key_name, False, marker)
+        _dispatch_key_chord(
+            key_name,
+            lambda key: self._api.key(key, True, marker),
+            lambda key: self._api.key(key, False, marker),
+            action.dwell_duration,
+            self._sleeper,
+            authorization.assert_current,
+        )
 
 
 def _kinematic_action(action_name: str) -> KinematicAction:
@@ -579,6 +597,48 @@ def _resolve_action_key(action: KinematicAction, keymap: KeymapConfig) -> str:
     if action.key is not None and action.key != expected:
         raise ValueError("selected key does not match the action keymap binding")
     return expected
+
+
+def _dispatch_key_chord(
+    key_name: str,
+    press: Callable[[str], object],
+    release: Callable[[str], object],
+    dwell: float,
+    sleeper: Callable[[float], object],
+    assert_current: Callable[[], object],
+) -> None:
+    parts = key_chord_parts(key_name)
+    modifiers, main_key = parts[:-1], parts[-1]
+    held: list[str] = []
+    main_pressed = False
+    try:
+        for modifier in modifiers:
+            assert_current()
+            press(modifier)
+            held.append(modifier)
+        if held:
+            sleeper(random.uniform(0.012, 0.035))
+        assert_current()
+        press(main_key)
+        main_pressed = True
+        sleeper(dwell)
+    finally:
+        release_error: Exception | None = None
+        if main_pressed:
+            try:
+                release(main_key)
+            except Exception as exc:
+                release_error = exc
+        if held:
+            sleeper(random.uniform(0.010, 0.028))
+        for modifier in reversed(held):
+            try:
+                release(modifier)
+            except Exception as exc:
+                if release_error is None:
+                    release_error = exc
+        if release_error is not None:
+            raise release_error
 
 
 class CtypesWin32InputAPI:
@@ -1246,21 +1306,26 @@ class PynputControllerAdapter:
             key_name = random.choice(self.keymap.noise_keys)
         else:
             key_name = self.keymap.action_keys[action_name]
-        key = self._translate_key(key_name)
         dwell = action.dwell_duration if isinstance(action, KinematicAction) else 0.08
         if hasattr(self._controller, "press") and hasattr(self._controller, "release"):
-            self._controller.press(key)
-            try:
-                self._sleeper(dwell)
-            finally:
-                self._controller.release(key)
+            _dispatch_key_chord(
+                key_name,
+                lambda name: self._controller.press(self._translate_key(name)),
+                lambda name: self._controller.release(self._translate_key(name)),
+                dwell,
+                self._sleeper,
+                authorization.assert_current,
+            )
         else:
+            if len(key_chord_parts(key_name)) > 1:
+                raise ValueError("the configured controller does not support modifier chords")
+            key = self._translate_key(key_name)
             self._controller.tap(key)
 
     def _translate_key(self, name: str) -> object:
         if self._keyboard_module is None:
             return name
         pynput_name = key_to_pynput_name(name)
-        if len(pynput_name) == 1 and pynput_name.isalnum():
+        if len(pynput_name) == 1:
             return pynput_name
         return getattr(self._keyboard_module.Key, pynput_name)

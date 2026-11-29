@@ -7,6 +7,7 @@ use thiserror::Error;
 pub const STATE_DIM: usize = 14;
 pub const KEYBOARD_DIM: usize = 11;
 pub const MAX_RULE_INTERVAL_SECONDS: f64 = 3600.0;
+pub const ANSI_104_KEY_COUNT: usize = 104;
 
 pub const REQUIRED_ACTIONS: [&str; 8] = [
     "TELEPORT",
@@ -397,15 +398,17 @@ impl KeymapConfig {
 
         self.arm_toggle_key = normalize_key_name(&self.arm_toggle_key)?;
         self.shutdown_key = normalize_key_name(&self.shutdown_key)?;
-        let arm_vk = key_to_vk(&self.arm_toggle_key)?;
-        let shutdown_vk = key_to_vk(&self.shutdown_key)?;
+        let arm_vk = canonical_vk(key_to_vk(&self.arm_toggle_key)?);
+        let shutdown_vk = canonical_vk(key_to_vk(&self.shutdown_key)?);
         if arm_vk == shutdown_vk {
             return Err(RuleError::DuplicateControlHotkeys);
         }
 
         let mut reserved_vks = BTreeSet::new();
         for key in self.action_keys.values().chain(self.noise_keys.iter()) {
-            reserved_vks.insert(key_to_vk(key)?);
+            for part in chord_key_names(key)? {
+                reserved_vks.insert(canonical_vk(key_to_vk(&part)?));
+            }
         }
         if reserved_vks.contains(&arm_vk) || reserved_vks.contains(&shutdown_vk) {
             return Err(RuleError::ControlHotkeyOverlap);
@@ -419,6 +422,9 @@ impl KeymapConfig {
             .iter()
             .map(|key| normalize_key_name(key))
             .collect::<Result<Vec<_>, _>>()?;
+        if self.tracked_keys.iter().any(|key| key.contains('+')) {
+            return Err(RuleError::InvalidTrackedKeys);
+        }
 
         let available: BTreeSet<String> = self
             .action_keys
@@ -465,8 +471,8 @@ impl KeymapConfig {
 
         self.arm_toggle_key = normalize_key_name(&self.arm_toggle_key)?;
         self.shutdown_key = normalize_key_name(&self.shutdown_key)?;
-        let arm_vk = key_to_vk(&self.arm_toggle_key)?;
-        let shutdown_vk = key_to_vk(&self.shutdown_key)?;
+        let arm_vk = canonical_vk(key_to_vk(&self.arm_toggle_key)?);
+        let shutdown_vk = canonical_vk(key_to_vk(&self.shutdown_key)?);
         if arm_vk == shutdown_vk {
             return Err(RuleError::DuplicateControlHotkeys);
         }
@@ -481,8 +487,14 @@ impl KeymapConfig {
         for rule in &mut self.input_rules {
             rule.normalize_and_validate()?;
             for key in &rule.keys {
-                let vk = key_to_vk(key)?;
-                if vk == arm_vk || vk == shutdown_vk {
+                let overlaps_control = chord_key_names(key)?.iter().try_fold(
+                    false,
+                    |overlaps, part| -> Result<bool, RuleError> {
+                        let vk = canonical_vk(key_to_vk(part)?);
+                        Ok(overlaps || vk == arm_vk || vk == shutdown_vk)
+                    },
+                )?;
+                if overlaps_control {
                     return Err(RuleError::ControlHotkeyOverlap);
                 }
                 if available.insert(key.clone()) {
@@ -516,8 +528,8 @@ impl KeymapConfig {
     }
 
     pub fn normalize_and_validate_behavior_primitives(&mut self) -> Result<(), RuleError> {
-        let arm_vk = key_to_vk(&self.arm_toggle_key)?;
-        let shutdown_vk = key_to_vk(&self.shutdown_key)?;
+        let arm_vk = canonical_vk(key_to_vk(&self.arm_toggle_key)?);
+        let shutdown_vk = canonical_vk(key_to_vk(&self.shutdown_key)?);
 
         let mut var_names = BTreeSet::new();
         for v in &mut self.state_vars {
@@ -721,8 +733,14 @@ impl KeymapConfig {
                         let mut norm = Vec::with_capacity(keys.len());
                         for k in keys.iter() {
                             let canonical = normalize_key_name(k)?;
-                            let vk = key_to_vk(&canonical)?;
-                            if vk == arm_vk || vk == shutdown_vk {
+                            let overlaps_control = chord_key_names(&canonical)?.iter().try_fold(
+                                false,
+                                |overlaps, part| -> Result<bool, RuleError> {
+                                    let vk = canonical_vk(key_to_vk(part)?);
+                                    Ok(overlaps || vk == arm_vk || vk == shutdown_vk)
+                                },
+                            )?;
+                            if overlaps_control {
                                 return Err(RuleError::ControlHotkeyOverlap);
                             }
                             norm.push(canonical);
@@ -813,8 +831,7 @@ pub fn conditions_overlap(rules: &[&InputRule]) -> bool {
             if equals.iter().any(|&v| v != first_eq) {
                 return false;
             }
-            if excluded.contains(&first_eq)
-                || !conditions.iter().all(|c| c.matches_value(first_eq))
+            if excluded.contains(&first_eq) || !conditions.iter().all(|c| c.matches_value(first_eq))
             {
                 return false;
             }
@@ -868,28 +885,123 @@ pub fn normalize_key_name(raw: &str) -> Result<String, RuleError> {
     if upper.is_empty() {
         return Err(RuleError::EmptyKey);
     }
+    if upper.contains('+') && upper != "+" {
+        return normalize_key_chord(&upper);
+    }
+    normalize_single_key_name(&upper, raw)
+}
+
+pub fn normalize_key_chord(raw: &str) -> Result<String, RuleError> {
+    let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
+    if !(2..=4).contains(&parts.len()) || parts.iter().any(|part| part.is_empty()) {
+        return Err(RuleError::UnsupportedKey(raw.to_string()));
+    }
+    let mut modifiers = BTreeSet::new();
+    let mut modifier_identities = BTreeSet::new();
+    let mut main_key = None;
+    for part in parts {
+        let canonical = normalize_single_key_name(&part.to_ascii_uppercase(), raw)?;
+        if is_modifier_key(&canonical) {
+            if !modifier_identities.insert(modifier_identity(&canonical)) {
+                return Err(RuleError::UnsupportedKey(raw.to_string()));
+            }
+            modifiers.insert(canonical);
+        } else if main_key.replace(canonical).is_some() {
+            return Err(RuleError::UnsupportedKey(raw.to_string()));
+        }
+    }
+    let main_key = main_key.ok_or_else(|| RuleError::UnsupportedKey(raw.to_string()))?;
+    let mut ordered = Vec::with_capacity(modifiers.len() + 1);
+    for modifier in [
+        "CTRL", "LCTRL", "RCTRL", "ALT", "LALT", "RALT", "SHIFT", "LSHIFT", "RSHIFT",
+    ] {
+        if modifiers.contains(modifier) {
+            ordered.push(modifier.to_string());
+        }
+    }
+    ordered.push(main_key);
+    Ok(ordered.join("+"))
+}
+
+pub fn chord_key_names(raw: &str) -> Result<Vec<String>, RuleError> {
+    let canonical = normalize_key_name(raw)?;
+    Ok(canonical.split('+').map(str::to_string).collect())
+}
+
+fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        "SHIFT" | "CTRL" | "ALT" | "LSHIFT" | "RSHIFT" | "LCTRL" | "RCTRL" | "LALT" | "RALT"
+    )
+}
+
+fn modifier_identity(key: &str) -> &'static str {
+    match key {
+        "SHIFT" | "LSHIFT" => "LSHIFT",
+        "RSHIFT" => "RSHIFT",
+        "CTRL" | "LCTRL" => "LCTRL",
+        "RCTRL" => "RCTRL",
+        "ALT" | "LALT" => "LALT",
+        "RALT" => "RALT",
+        _ => "",
+    }
+}
+
+fn canonical_vk(vk: u16) -> u16 {
+    match vk {
+        0xA0 | 0xA1 => 0x10,
+        0xA2 | 0xA3 => 0x11,
+        0xA4 | 0xA5 => 0x12,
+        _ => vk,
+    }
+}
+
+fn normalize_single_key_name(upper: &str, raw: &str) -> Result<String, RuleError> {
     if special_key_vk(&upper).is_some() {
-        return Ok(upper);
+        return Ok(upper.to_string());
+    }
+    if let Some(name) = oem_key_name(upper) {
+        return Ok(name.to_string());
     }
     let bytes = upper.as_bytes();
     if bytes.len() == 1 && bytes[0].is_ascii_uppercase() {
         return Ok((bytes[0] as char).to_ascii_lowercase().to_string());
     }
     if bytes.len() == 1 && bytes[0].is_ascii_digit() {
-        return Ok(upper);
+        return Ok(upper.to_string());
     }
     if let Some(rest) = upper.strip_prefix('F') {
         if let Ok(num) = rest.parse::<u8>() {
             if (1..=12).contains(&num) && rest == num.to_string() {
-                return Ok(upper);
+                return Ok(upper.to_string());
             }
         }
     }
     Err(RuleError::UnsupportedKey(raw.to_string()))
 }
 
+fn oem_key_name(key: &str) -> Option<&'static str> {
+    match key {
+        "`" | "~" | "GRAVE" => Some("GRAVE"),
+        "-" | "_" | "MINUS" => Some("MINUS"),
+        "=" | "+" | "EQUAL" => Some("EQUAL"),
+        "[" | "{" | "LBRACKET" => Some("LBRACKET"),
+        "]" | "}" | "RBRACKET" => Some("RBRACKET"),
+        "\\" | "|" | "BACKSLASH" => Some("BACKSLASH"),
+        ";" | ":" | "SEMICOLON" => Some("SEMICOLON"),
+        "'" | "\"" | "APOSTROPHE" => Some("APOSTROPHE"),
+        "," | "<" | "COMMA" => Some("COMMA"),
+        "." | ">" | "PERIOD" => Some("PERIOD"),
+        "/" | "?" | "SLASH" => Some("SLASH"),
+        _ => None,
+    }
+}
+
 pub fn key_to_vk(raw: &str) -> Result<u16, RuleError> {
     let canonical = normalize_key_name(raw)?;
+    if canonical.contains('+') {
+        return Err(RuleError::UnsupportedKey(raw.to_string()));
+    }
     if let Some(vk) = special_key_vk(&canonical) {
         return Ok(vk);
     }
@@ -910,6 +1022,29 @@ pub fn key_to_vk(raw: &str) -> Result<u16, RuleError> {
 
 pub fn vk_to_key_name(vk: u16) -> Option<String> {
     match vk {
+        0xA0 => Some("LSHIFT".into()),
+        0xA1 => Some("RSHIFT".into()),
+        0xA2 => Some("LCTRL".into()),
+        0xA3 => Some("RCTRL".into()),
+        0xA4 => Some("LALT".into()),
+        0xA5 => Some("RALT".into()),
+        0x5B => Some("LWIN".into()),
+        0x5C => Some("RWIN".into()),
+        0x5D => Some("MENU".into()),
+        0x2C => Some("PRINT_SCREEN".into()),
+        0x91 => Some("SCROLL_LOCK".into()),
+        0x90 => Some("NUM_LOCK".into()),
+        0xC0 => Some("GRAVE".into()),
+        0xBD => Some("MINUS".into()),
+        0xBB => Some("EQUAL".into()),
+        0xDB => Some("LBRACKET".into()),
+        0xDD => Some("RBRACKET".into()),
+        0xDC => Some("BACKSLASH".into()),
+        0xBA => Some("SEMICOLON".into()),
+        0xDE => Some("APOSTROPHE".into()),
+        0xBC => Some("COMMA".into()),
+        0xBE => Some("PERIOD".into()),
+        0xBF => Some("SLASH".into()),
         0x20 => Some("SPACE".into()),
         0x0D => Some("ENTER".into()),
         0x1B => Some("ESC".into()),
@@ -930,6 +1065,12 @@ pub fn vk_to_key_name(vk: u16) -> Option<String> {
         0x27 => Some("RIGHT".into()),
         0x14 => Some("CAPS_LOCK".into()),
         0x13 => Some("PAUSE".into()),
+        0x60..=0x69 => Some(format!("NUMPAD{}", vk - 0x60)),
+        0x6A => Some("NUMPAD_MUL".into()),
+        0x6B => Some("NUMPAD_ADD".into()),
+        0x6D => Some("NUMPAD_SUB".into()),
+        0x6E => Some("NUMPAD_DEC".into()),
+        0x6F => Some("NUMPAD_DIV".into()),
         0x41..=0x5A => Some(((vk as u8 as char).to_ascii_lowercase()).to_string()),
         0x30..=0x39 => Some((vk as u8 as char).to_string()),
         0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
@@ -939,6 +1080,45 @@ pub fn vk_to_key_name(vk: u16) -> Option<String> {
 
 fn special_key_vk(name: &str) -> Option<u16> {
     match name {
+        "LSHIFT" => Some(0xA0),
+        "RSHIFT" => Some(0xA1),
+        "LCTRL" => Some(0xA2),
+        "RCTRL" => Some(0xA3),
+        "LALT" => Some(0xA4),
+        "RALT" => Some(0xA5),
+        "LWIN" => Some(0x5B),
+        "RWIN" => Some(0x5C),
+        "MENU" => Some(0x5D),
+        "PRINT_SCREEN" => Some(0x2C),
+        "SCROLL_LOCK" => Some(0x91),
+        "NUM_LOCK" => Some(0x90),
+        "NUMPAD_ENTER" => Some(0x0D),
+        "NUMPAD_MUL" => Some(0x6A),
+        "NUMPAD_ADD" => Some(0x6B),
+        "NUMPAD_SUB" => Some(0x6D),
+        "NUMPAD_DEC" => Some(0x6E),
+        "NUMPAD_DIV" => Some(0x6F),
+        "NUMPAD0" => Some(0x60),
+        "NUMPAD1" => Some(0x61),
+        "NUMPAD2" => Some(0x62),
+        "NUMPAD3" => Some(0x63),
+        "NUMPAD4" => Some(0x64),
+        "NUMPAD5" => Some(0x65),
+        "NUMPAD6" => Some(0x66),
+        "NUMPAD7" => Some(0x67),
+        "NUMPAD8" => Some(0x68),
+        "NUMPAD9" => Some(0x69),
+        "GRAVE" => Some(0xC0),
+        "MINUS" => Some(0xBD),
+        "EQUAL" => Some(0xBB),
+        "LBRACKET" => Some(0xDB),
+        "RBRACKET" => Some(0xDD),
+        "BACKSLASH" => Some(0xDC),
+        "SEMICOLON" => Some(0xBA),
+        "APOSTROPHE" => Some(0xDE),
+        "COMMA" => Some(0xBC),
+        "PERIOD" => Some(0xBE),
+        "SLASH" => Some(0xBF),
         "SPACE" => Some(0x20),
         "ENTER" => Some(0x0D),
         "ESC" => Some(0x1B),
@@ -1022,6 +1202,75 @@ mod tests {
         assert!(matches!(
             km.normalize_and_validate(),
             Err(RuleError::ConflictingRuleTiming)
+        ));
+    }
+
+    #[test]
+    fn accepts_all_ansi_104_key_names_and_oem_symbol_aliases() {
+        assert_eq!(ANSI_104_KEY_COUNT, 104);
+        for key in [
+            "GRAVE",
+            "MINUS",
+            "EQUAL",
+            "LBRACKET",
+            "RBRACKET",
+            "BACKSLASH",
+            "SEMICOLON",
+            "APOSTROPHE",
+            "COMMA",
+            "PERIOD",
+            "SLASH",
+            "NUMPAD0",
+            "NUMPAD9",
+            "NUMPAD_MUL",
+            "NUMPAD_ADD",
+            "NUMPAD_SUB",
+            "NUMPAD_DEC",
+            "NUMPAD_DIV",
+            "LSHIFT",
+            "RSHIFT",
+            "LCTRL",
+            "RCTRL",
+            "LALT",
+            "RALT",
+            "LWIN",
+            "RWIN",
+            "MENU",
+            "PRINT_SCREEN",
+            "SCROLL_LOCK",
+            "NUM_LOCK",
+            "NUMPAD_ENTER",
+        ] {
+            assert_eq!(normalize_key_name(key).unwrap(), key);
+        }
+        assert_eq!(normalize_key_name("-").unwrap(), "MINUS");
+        assert_eq!(normalize_key_name("[").unwrap(), "LBRACKET");
+        assert_eq!(normalize_key_name("+").unwrap(), "EQUAL");
+        assert_eq!(key_to_vk("NUMPAD_DIV").unwrap(), 0x6F);
+        assert_eq!(vk_to_key_name(0xA3).as_deref(), Some("RCTRL"));
+    }
+
+    #[test]
+    fn canonicalizes_chords_and_detects_control_overlap_in_every_component() {
+        assert_eq!(normalize_key_name(" shift + s ").unwrap(), "SHIFT+s");
+        assert_eq!(normalize_key_name("s+ctrl").unwrap(), "CTRL+s");
+        assert!(key_to_vk("CTRL+S").is_err());
+        assert!(normalize_key_name("CTRL+CTRL+S").is_err());
+        assert!(normalize_key_name("CTRL+LCTRL+S").is_err());
+        assert!(normalize_key_name("CTRL+S+W").is_err());
+
+        let mut km = KeymapConfig::default();
+        km.action_keys.insert("BATTERY".into(), "CTRL+S".into());
+        assert!(km.normalize_and_validate().is_ok());
+
+        let mut conflicting = KeymapConfig::default();
+        conflicting
+            .action_keys
+            .insert("BATTERY".into(), "CTRL+S".into());
+        conflicting.arm_toggle_key = "CTRL".into();
+        assert!(matches!(
+            conflicting.normalize_and_validate(),
+            Err(RuleError::ControlHotkeyOverlap)
         ));
     }
 }

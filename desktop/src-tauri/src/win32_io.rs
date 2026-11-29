@@ -1,7 +1,7 @@
 //! Mockable OS sensor/controller traits, high-precision timing helper, and gated Win32 boundary.
 
 use crate::authority::{ArmedStep, AuthorityError};
-use crate::rules::{key_to_vk, normalize_key_name, RuleError};
+use crate::rules::{chord_key_names, key_to_vk, normalize_key_name, RuleError};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,7 +17,141 @@ pub const RUNNER_MAGIC_EXTRA_INFO: usize = 0xAD00_0001;
 pub enum ActionKind {
     Key,
     Pointer,
+    Click,
     Wait,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "space", rename_all = "snake_case")]
+pub enum PointerTarget {
+    WindowNormalized {
+        u: f64,
+        v: f64,
+        target_width_px: f64,
+    },
+    WindowClient {
+        x: i32,
+        y: i32,
+        target_width_px: f64,
+    },
+    Relative {
+        dx: i32,
+        dy: i32,
+        target_width_px: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedPointerTarget {
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub target_dx: i32,
+    pub target_dy: i32,
+    pub target_width_px: f64,
+    pub dpi: f64,
+}
+
+impl PointerTarget {
+    pub fn target_width_px(&self) -> f64 {
+        match self {
+            Self::WindowNormalized {
+                target_width_px, ..
+            }
+            | Self::WindowClient {
+                target_width_px, ..
+            }
+            | Self::Relative {
+                target_width_px, ..
+            } => *target_width_px,
+        }
+    }
+
+    fn validate(&self) -> Result<(), IoError> {
+        let width = self.target_width_px();
+        if !width.is_finite() || width <= 0.0 {
+            return Err(IoError::InvalidPointerTarget);
+        }
+        if let Self::WindowNormalized { u, v, .. } = self {
+            if !u.is_finite()
+                || !v.is_finite()
+                || !(0.0..=1.0).contains(u)
+                || !(0.0..=1.0).contains(v)
+            {
+                return Err(IoError::InvalidPointerTarget);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn resolve_pointer_target(
+    target: &PointerTarget,
+    client: ClientBounds,
+    cursor_x: i32,
+    cursor_y: i32,
+    dpi: f64,
+) -> Result<ResolvedPointerTarget, IoError> {
+    target.validate()?;
+    let client_width = client.right as i64 - client.left as i64;
+    let client_height = client.bottom as i64 - client.top as i64;
+    if !dpi.is_finite() || dpi <= 0.0 || client_width <= 0 || client_height <= 0 {
+        return Err(IoError::InvalidPointerTarget);
+    }
+    let scale = dpi / 96.0;
+    let scaled_target_width = target.target_width_px() * scale;
+    if !scaled_target_width.is_finite() || scaled_target_width <= 0.0 {
+        return Err(IoError::InvalidPointerTarget);
+    }
+    let (screen_x, screen_y) = match target {
+        PointerTarget::WindowNormalized { u, v, .. } => (
+            client.left as f64 + (u * (client_width - 1) as f64).round(),
+            client.top as f64 + (v * (client_height - 1) as f64).round(),
+        ),
+        PointerTarget::WindowClient { x, y, .. } => (
+            client.left as f64 + *x as f64,
+            client.top as f64 + *y as f64,
+        ),
+        PointerTarget::Relative { dx, dy, .. } => (
+            cursor_x as f64 + (*dx as f64 * scale).round(),
+            cursor_y as f64 + (*dy as f64 * scale).round(),
+        ),
+    };
+    if !screen_x.is_finite()
+        || !screen_y.is_finite()
+        || screen_x < client.left as f64
+        || screen_x >= client.right as f64
+        || screen_y < client.top as f64
+        || screen_y >= client.bottom as f64
+    {
+        return Err(IoError::OutOfTargetBounds);
+    }
+    let screen_x = screen_x.round() as i32;
+    let screen_y = screen_y.round() as i32;
+    Ok(ResolvedPointerTarget {
+        screen_x,
+        screen_y,
+        target_dx: screen_x.saturating_sub(cursor_x),
+        target_dy: screen_y.saturating_sub(cursor_y),
+        target_width_px: target.target_width_px() * scale,
+        dpi,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +162,10 @@ pub struct KinematicAction {
     pub dwell_duration: f64,
     pub inter_action_delay: f64,
     pub pointer_delta: (i32, i32),
+    #[serde(default)]
+    pub pointer_target: Option<PointerTarget>,
+    #[serde(default)]
+    pub mouse_button: Option<MouseButton>,
 }
 
 #[derive(Debug, Error)]
@@ -50,6 +188,14 @@ pub enum IoError {
     InjectionFailed(String),
     #[error("live OS input injection is only supported on Windows")]
     UnsupportedPlatform,
+    #[error("pointer target is invalid")]
+    InvalidPointerTarget,
+    #[error("pointer target resolves outside the authorized client window")]
+    OutOfTargetBounds,
+    #[error("hardware HID link lost: {0}")]
+    HardwareLinkLost(String),
+    #[error("raw input device attribution is unavailable: {0}")]
+    DeviceAttributionUnavailable(String),
 }
 
 impl KinematicAction {
@@ -64,6 +210,11 @@ impl KinematicAction {
         if self.kind == ActionKind::Key {
             let key = self.key.as_deref().ok_or(IoError::MissingKey)?;
             normalize_key_name(key)?;
+        }
+        if matches!(self.kind, ActionKind::Pointer | ActionKind::Click) {
+            if let Some(target) = &self.pointer_target {
+                target.validate()?;
+            }
         }
         Ok(())
     }
@@ -89,6 +240,12 @@ pub trait SensorAdapter: Send + Sync {
 
 pub trait ControllerAdapter: Send + Sync {
     fn dispatch(&self, action: &KinematicAction, step: &ArmedStep) -> Result<(), IoError>;
+}
+
+impl<C: ControllerAdapter + ?Sized> ControllerAdapter for Arc<C> {
+    fn dispatch(&self, action: &KinematicAction, step: &ArmedStep) -> Result<(), IoError> {
+        (**self).dispatch(action, step)
+    }
 }
 
 /// Safe in-memory virtual adapter used by default consumer mode and automated tests.
@@ -155,7 +312,9 @@ pub struct AuthorizedWindowController<S: SensorAdapter, C: ControllerAdapter> {
     pub inner: C,
 }
 
-impl<S: SensorAdapter, C: ControllerAdapter> ControllerAdapter for AuthorizedWindowController<S, C> {
+impl<S: SensorAdapter, C: ControllerAdapter> ControllerAdapter
+    for AuthorizedWindowController<S, C>
+{
     fn dispatch(&self, action: &KinematicAction, step: &ArmedStep) -> Result<(), IoError> {
         if !self.explicitly_confirmed || self.authorized_title.trim().is_empty() {
             return Err(IoError::UnconfirmedTarget);
@@ -201,6 +360,14 @@ pub fn is_extended_key(canonical: &str) -> bool {
             | "PAGE_DOWN"
             | "INSERT"
             | "DELETE"
+            | "RCTRL"
+            | "RALT"
+            | "LWIN"
+            | "RWIN"
+            | "MENU"
+            | "PRINT_SCREEN"
+            | "NUMPAD_DIV"
+            | "NUMPAD_ENTER"
     )
 }
 
@@ -213,6 +380,43 @@ pub fn fallback_scan_code(canonical: &str) -> u16 {
         "CTRL" => 0x1D,
         "SHIFT" => 0x2A,
         "ALT" => 0x38,
+        "LSHIFT" => 0x2A,
+        "RSHIFT" => 0x36,
+        "LCTRL" | "RCTRL" => 0x1D,
+        "LALT" | "RALT" => 0x38,
+        "GRAVE" => 0x29,
+        "MINUS" => 0x0C,
+        "EQUAL" => 0x0D,
+        "LBRACKET" => 0x1A,
+        "RBRACKET" => 0x1B,
+        "BACKSLASH" => 0x2B,
+        "SEMICOLON" => 0x27,
+        "APOSTROPHE" => 0x28,
+        "COMMA" => 0x33,
+        "PERIOD" => 0x34,
+        "SLASH" => 0x35,
+        "PRINT_SCREEN" => 0x37,
+        "SCROLL_LOCK" => 0x46,
+        "NUM_LOCK" => 0x45,
+        "LWIN" => 0x5B,
+        "RWIN" => 0x5C,
+        "MENU" => 0x5D,
+        "NUMPAD_ENTER" => 0x1C,
+        "NUMPAD_DIV" => 0x35,
+        "NUMPAD_MUL" => 0x37,
+        "NUMPAD_SUB" => 0x4A,
+        "NUMPAD_ADD" => 0x4E,
+        "NUMPAD_DEC" => 0x53,
+        "NUMPAD0" => 0x52,
+        "NUMPAD1" => 0x4F,
+        "NUMPAD2" => 0x50,
+        "NUMPAD3" => 0x51,
+        "NUMPAD4" => 0x4B,
+        "NUMPAD5" => 0x4C,
+        "NUMPAD6" => 0x4D,
+        "NUMPAD7" => 0x47,
+        "NUMPAD8" => 0x48,
+        "NUMPAD9" => 0x49,
         "SPACE" => 0x39,
         "CAPS_LOCK" => 0x3A,
         "PAUSE" => 0x45,
@@ -309,7 +513,7 @@ pub fn enumerate_target_windows() -> Vec<WindowTarget> {
 pub mod win32_native {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
     type HWND = isize;
     type HANDLE = isize;
@@ -320,6 +524,14 @@ pub mod win32_native {
     const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+    const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
     const MAPVK_VK_TO_VSC: u32 = 0;
 
     const SM_XVIRTUALSCREEN: i32 = 76;
@@ -420,12 +632,19 @@ pub mod win32_native {
 
     #[link(name = "user32")]
     extern "system" {
-        fn EnumWindows(lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32, l_param: isize) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
         fn IsWindowVisible(hwnd: HWND) -> i32;
         fn GetWindowTextLengthW(hwnd: HWND) -> i32;
         fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetForegroundWindow() -> HWND;
         fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
+        fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
+        fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> i32;
+        fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
@@ -437,7 +656,12 @@ pub mod win32_native {
         ) -> HHOOK;
         fn UnhookWindowsHookEx(hhk: HHOOK) -> i32;
         fn CallNextHookEx(hhk: HHOOK, n_code: i32, w_param: usize, l_param: isize) -> isize;
-        fn GetMessageW(lp_msg: *mut MSG, hwnd: HWND, msg_filter_min: u32, msg_filter_max: u32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut MSG,
+            hwnd: HWND,
+            msg_filter_min: u32,
+            msg_filter_max: u32,
+        ) -> i32;
         fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
 
@@ -457,7 +681,9 @@ pub mod win32_native {
         let mut buf = vec![0u16; (len as usize) + 1];
         let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if copied > 0 {
-            let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string();
+            let title = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string();
             if !title.is_empty() {
                 let titles = &mut *(l_param as *mut Vec<String>);
                 titles.push(title);
@@ -479,7 +705,9 @@ pub mod win32_native {
         if copied <= 0 {
             return String::new();
         }
-        String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string()
+        String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_string()
     }
 
     pub struct Win32SensorAdapter;
@@ -532,9 +760,16 @@ pub mod win32_native {
         }
     }
 
-    pub struct Win32SendInputController;
+    #[derive(Clone)]
+    pub struct Win32SendInputController {
+        motor: Arc<Mutex<crate::motor::HumanMotorEngine>>,
+    }
 
     impl Win32SendInputController {
+        pub fn with_motor(motor: Arc<Mutex<crate::motor::HumanMotorEngine>>) -> Self {
+            Self { motor }
+        }
+
         fn send_key_event(canonical: &str, pressed: bool) -> Result<(), IoError> {
             let vk = key_to_vk(canonical)?;
             let mapped = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
@@ -594,6 +829,204 @@ pub mod win32_native {
             }
             Ok(())
         }
+
+        fn send_mouse_absolute(x: i32, y: i32) -> Result<(), IoError> {
+            let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if width <= 1 || height <= 1 {
+                return Err(IoError::InjectionFailed(
+                    "virtual screen bounds unavailable".into(),
+                ));
+            }
+            let input = INPUT {
+                kind: INPUT_MOUSE,
+                u: INPUT_UNION {
+                    mi: MOUSEINPUT {
+                        dx: (((x - left) as i64 * 65535) / (width - 1) as i64).clamp(0, 65535)
+                            as i32,
+                        dy: (((y - top) as i64 * 65535) / (height - 1) as i64).clamp(0, 65535)
+                            as i32,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dw_extra_info: RUNNER_MAGIC_EXTRA_INFO,
+                    },
+                },
+            };
+            let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+            if sent != 1 {
+                return Err(IoError::InjectionFailed(format!(
+                    "SendInput absolute mouse returned {sent}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn send_mouse_button(button: MouseButton, pressed: bool) -> Result<(), IoError> {
+            let flags = match (button, pressed) {
+                (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+            };
+            let input = INPUT {
+                kind: INPUT_MOUSE,
+                u: INPUT_UNION {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: 0,
+                        dw_flags: flags,
+                        time: 0,
+                        dw_extra_info: RUNNER_MAGIC_EXTRA_INFO,
+                    },
+                },
+            };
+            let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+            if sent != 1 {
+                return Err(IoError::InjectionFailed(format!(
+                    "SendInput mouse button returned {sent}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn resolve_focused_pointer(
+            target: &PointerTarget,
+        ) -> Result<(ResolvedPointerTarget, POINT), IoError> {
+            let hwnd = unsafe { GetForegroundWindow() };
+            if hwnd == 0 {
+                return Err(IoError::OutOfTargetBounds);
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+                return Err(IoError::OutOfTargetBounds);
+            }
+            let mut upper_left = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let mut lower_right = POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            if unsafe { ClientToScreen(hwnd, &mut upper_left) } == 0
+                || unsafe { ClientToScreen(hwnd, &mut lower_right) } == 0
+            {
+                return Err(IoError::OutOfTargetBounds);
+            }
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) } == 0 {
+                return Err(IoError::OutOfTargetBounds);
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64;
+            let client = ClientBounds {
+                left: upper_left.x,
+                top: upper_left.y,
+                right: lower_right.x,
+                bottom: lower_right.y,
+            };
+            let resolved = resolve_pointer_target(target, client, cursor.x, cursor.y, dpi)?;
+            Ok((resolved, cursor))
+        }
+
+        fn send_pointer_plan(
+            &self,
+            target: &PointerTarget,
+            step: &ArmedStep,
+        ) -> Result<(), IoError> {
+            let (resolved, cursor) = Self::resolve_focused_pointer(target)?;
+            let plan = self
+                .motor
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .plan_mouse_movement(
+                    resolved.target_dx,
+                    resolved.target_dy,
+                    resolved.target_width_px,
+                    96.0,
+                )
+                .map_err(|_error| IoError::InvalidPointerTarget)?;
+            let mut x = cursor.x;
+            let mut y = cursor.y;
+            for part in plan {
+                step.assert_current()?;
+                x = x.saturating_add(part.dx);
+                y = y.saturating_add(part.dy);
+                Self::send_mouse_absolute(x, y)?;
+                precise_sleep(Duration::from_millis(part.dt_ms as u64));
+            }
+            step.assert_current()?;
+            Ok(())
+        }
+
+        fn send_key_chord(
+            &self,
+            canonical: &str,
+            dwell: Duration,
+            step: &ArmedStep,
+        ) -> Result<(), IoError> {
+            let mut keys = chord_key_names(canonical)?;
+            let main_key = keys.pop().ok_or(IoError::MissingKey)?;
+            let mut held = Vec::new();
+            for modifier in keys {
+                if let Err(error) = step.assert_current() {
+                    Self::release_held_keys(&mut held);
+                    return Err(error.into());
+                }
+                if let Err(error) = Self::send_key_event(&modifier, true) {
+                    Self::release_held_keys(&mut held);
+                    return Err(error);
+                }
+                held.push(modifier);
+            }
+            if !held.is_empty() {
+                precise_sleep(Duration::from_millis(chord_stagger_ms(12, 35)));
+            }
+            if let Err(error) = step.assert_current() {
+                Self::release_held_keys(&mut held);
+                return Err(error.into());
+            }
+            if let Err(error) = Self::send_key_event(&main_key, true) {
+                Self::release_held_keys(&mut held);
+                return Err(error);
+            }
+            held.push(main_key.clone());
+            precise_sleep(dwell);
+            if let Err(error) = Self::send_key_event(&main_key, false) {
+                Self::release_held_keys(&mut held);
+                return Err(error);
+            }
+            held.pop();
+            if let Err(error) = step.assert_current() {
+                Self::release_held_keys(&mut held);
+                return Err(error.into());
+            }
+            if !held.is_empty() {
+                precise_sleep(Duration::from_millis(chord_stagger_ms(10, 28)));
+            }
+            let mut release_error = None;
+            while let Some(modifier) = held.pop() {
+                if let Err(error) = Self::send_key_event(&modifier, false) {
+                    release_error = Some(error);
+                }
+            }
+            step.assert_current()?;
+            if let Some(error) = release_error {
+                return Err(error);
+            }
+            Ok(())
+        }
+
+        fn release_held_keys(held: &mut Vec<String>) {
+            while let Some(key) = held.pop() {
+                let _ = Self::send_key_event(&key, false);
+            }
+        }
     }
 
     impl ControllerAdapter for Win32SendInputController {
@@ -606,23 +1039,63 @@ pub mod win32_native {
                     step.assert_current()?;
                 }
                 ActionKind::Pointer => {
-                    let (dx, dy) = action.pointer_delta;
-                    Self::send_mouse_rel(dx, dy)?;
-                    step.assert_current()?;
+                    if let Some(target) = &action.pointer_target {
+                        self.send_pointer_plan(target, step)?;
+                    } else {
+                        let (dx, dy) = action.pointer_delta;
+                        Self::send_mouse_rel(dx, dy)?;
+                        step.assert_current()?;
+                    }
                 }
                 ActionKind::Key => {
                     let raw = action.key.as_deref().ok_or(IoError::MissingKey)?;
                     let canonical = normalize_key_name(raw)?;
-                    Self::send_key_event(&canonical, true)?;
-                    precise_sleep(Duration::from_secs_f64(action.dwell_duration));
-                    // Always release key-up even if human override revoked the step mid-dwell.
-                    let release_res = Self::send_key_event(&canonical, false);
+                    self.send_key_chord(
+                        &canonical,
+                        Duration::from_secs_f64(action.dwell_duration),
+                        step,
+                    )?;
+                }
+                ActionKind::Click => {
+                    if let Some(target) = &action.pointer_target {
+                        self.send_pointer_plan(target, step)?;
+                    } else {
+                        let transfer = self
+                            .motor
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .hand_transfer_to_mouse_ms();
+                        precise_sleep(Duration::from_millis(transfer as u64));
+                    }
+                    let dwell = self
+                        .motor
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .sample_mouse_click_dwell_ms();
+                    let button = action.mouse_button.unwrap_or_default();
+                    Self::send_mouse_button(button, true)?;
+                    precise_sleep(Duration::from_millis(dwell as u64));
+                    let release_result = Self::send_mouse_button(button, false);
                     step.assert_current()?;
-                    release_res?;
+                    release_result?;
                 }
             }
             Ok(())
         }
+    }
+
+    static CHORD_STAGGER_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+    fn chord_stagger_ms(minimum: u64, maximum: u64) -> u64 {
+        let time_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as u64;
+        let mut value = CHORD_STAGGER_STATE.fetch_add(time_seed | 1, Ordering::Relaxed) ^ time_seed;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        minimum + value % (maximum - minimum + 1)
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,7 +1108,12 @@ pub mod win32_native {
     static HOOK_ARM_VK: AtomicU16 = AtomicU16::new(0x14); // CAPS_LOCK
     static HOOK_SHUTDOWN_VK: AtomicU16 = AtomicU16::new(0x13); // PAUSE
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static RAW_INPUT_ATTRIBUTION_ACTIVE: AtomicBool = AtomicBool::new(false);
     static HOOK_SIGNAL_TX: Mutex<Option<std::sync::mpsc::Sender<HookSignal>>> = Mutex::new(None);
+
+    pub fn set_raw_input_attribution_active(active: bool) {
+        RAW_INPUT_ATTRIBUTION_ACTIVE.store(active, Ordering::Release);
+    }
 
     unsafe extern "system" fn ll_keyboard_proc(code: i32, w_param: usize, l_param: isize) -> isize {
         if code >= 0 && l_param != 0 {
@@ -649,7 +1127,10 @@ pub mod win32_native {
                     Some(HookSignal::Shutdown)
                 } else if kb.vk_code == arm_vk {
                     Some(HookSignal::ArmToggle)
-                } else if (kb.flags & LLKHF_INJECTED) == 0 && HOOK_ACTIVE.load(Ordering::Relaxed) {
+                } else if (kb.flags & LLKHF_INJECTED) == 0
+                    && HOOK_ACTIVE.load(Ordering::Relaxed)
+                    && !RAW_INPUT_ATTRIBUTION_ACTIVE.load(Ordering::Relaxed)
+                {
                     Some(HookSignal::HumanInput(Some(kb.vk_code)))
                 } else {
                     None
@@ -667,7 +1148,11 @@ pub mod win32_native {
     }
 
     unsafe extern "system" fn ll_mouse_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-        if code >= 0 && l_param != 0 && HOOK_ACTIVE.load(Ordering::Relaxed) {
+        if code >= 0
+            && l_param != 0
+            && HOOK_ACTIVE.load(Ordering::Relaxed)
+            && !RAW_INPUT_ATTRIBUTION_ACTIVE.load(Ordering::Relaxed)
+        {
             let ms = &*(l_param as *const MSLLHOOKSTRUCT);
             let is_click =
                 w_param == WM_LBUTTONDOWN || w_param == WM_RBUTTONDOWN || w_param == WM_MBUTTONDOWN;
@@ -820,6 +1305,8 @@ mod tests {
             dwell_duration: 0.058,
             inter_action_delay: 0.42,
             pointer_delta: (0, 0),
+            pointer_target: None,
+            mouse_button: None,
         }
     }
 
@@ -878,6 +1365,125 @@ mod tests {
         assert_eq!(fallback_scan_code("UP"), 0x48);
         assert_eq!(fallback_scan_code("d"), 0x20);
         assert_eq!(fallback_scan_code("SPACE"), 0x39);
+        assert!(is_extended_key("RCTRL"));
+        assert!(is_extended_key("NUMPAD_DIV"));
+        assert_eq!(fallback_scan_code("GRAVE"), 0x29);
+        assert_eq!(fallback_scan_code("NUMPAD7"), 0x47);
+        assert_eq!(fallback_scan_code("RSHIFT"), 0x36);
+    }
+
+    #[test]
+    fn fallback_scan_codes_cover_the_ansi_104_physical_domain() {
+        for key in crate::motor::ANSI_104_KEY_NAMES {
+            let canonical = normalize_key_name(key).unwrap();
+            assert!(key_to_vk(key).is_ok(), "missing virtual key: {key}");
+            assert_ne!(
+                fallback_scan_code(&canonical),
+                0,
+                "missing scan code: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_targets_resolve_dpi_and_reject_client_boundary_escape() {
+        let client = ClientBounds {
+            left: 100,
+            top: 50,
+            right: 500,
+            bottom: 350,
+        };
+        let normalized = resolve_pointer_target(
+            &PointerTarget::WindowNormalized {
+                u: 1.0,
+                v: 0.0,
+                target_width_px: 20.0,
+            },
+            client,
+            120,
+            80,
+            144.0,
+        )
+        .unwrap();
+        assert_eq!((normalized.screen_x, normalized.screen_y), (499, 50));
+        assert_eq!((normalized.target_dx, normalized.target_dy), (379, -30));
+        assert_eq!(normalized.target_width_px, 30.0);
+
+        let relative = resolve_pointer_target(
+            &PointerTarget::Relative {
+                dx: 20,
+                dy: 10,
+                target_width_px: 8.0,
+            },
+            client,
+            200,
+            100,
+            144.0,
+        )
+        .unwrap();
+        assert_eq!((relative.screen_x, relative.screen_y), (230, 115));
+
+        assert!(matches!(
+            resolve_pointer_target(
+                &PointerTarget::WindowClient {
+                    x: 400,
+                    y: 10,
+                    target_width_px: 12.0
+                },
+                client,
+                120,
+                80,
+                96.0,
+            ),
+            Err(IoError::OutOfTargetBounds)
+        ));
+    }
+
+    #[test]
+    fn pointer_target_rejects_non_finite_coordinates_and_dpi() {
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        assert!(matches!(
+            resolve_pointer_target(
+                &PointerTarget::WindowNormalized {
+                    u: f64::NAN,
+                    v: 0.5,
+                    target_width_px: 4.0
+                },
+                bounds,
+                5,
+                5,
+                96.0,
+            ),
+            Err(IoError::InvalidPointerTarget)
+        ));
+        assert!(matches!(
+            resolve_pointer_target(
+                &PointerTarget::WindowNormalized {
+                    u: 0.5,
+                    v: 0.5,
+                    target_width_px: 4.0
+                },
+                bounds,
+                5,
+                5,
+                f64::INFINITY,
+            ),
+            Err(IoError::InvalidPointerTarget)
+        ));
+    }
+
+    #[test]
+    fn key_actions_validate_canonical_modifier_chords() {
+        let mut action = sample_action();
+        action.key = Some("shift+d".into());
+        assert!(action.validate().is_ok());
+        action.key = Some("CTRL+SHIFT".into());
+        assert!(action.validate().is_err());
     }
 
     #[test]

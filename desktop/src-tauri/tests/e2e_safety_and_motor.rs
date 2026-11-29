@@ -76,6 +76,8 @@ fn end_to_end_human_takeover_and_fail_closed_breaker_pipeline() {
         dwell_duration: dwell_ms as f64 / 1000.0,
         inter_action_delay: flight_ms as f64 / 1000.0,
         pointer_delta: (0, 0),
+        pointer_target: None,
+        mouse_button: None,
     };
     sandbox.dispatch(&action, &step).unwrap();
     assert_eq!(sandbox.dispatched_actions().len(), 1);
@@ -105,16 +107,42 @@ fn end_to_end_human_takeover_and_fail_closed_breaker_pipeline() {
 #[test]
 fn calibrated_motor_engine_passes_critic_and_generates_exact_curved_pointer() {
     let samples = vec![
-        KeystrokeSample { key: "d".into(), prev_key: None, dwell_ms: 54.0, flight_ms: 290.0 },
-        KeystrokeSample { key: "UP".into(), prev_key: Some("d".into()), dwell_ms: 72.0, flight_ms: 360.0 },
-        KeystrokeSample { key: "w".into(), prev_key: Some("UP".into()), dwell_ms: 61.0, flight_ms: 315.0 },
-        KeystrokeSample { key: "SPACE".into(), prev_key: Some("w".into()), dwell_ms: 59.0, flight_ms: 410.0 },
-        KeystrokeSample { key: "d".into(), prev_key: Some("SPACE".into()), dwell_ms: 49.0, flight_ms: 265.0 },
+        KeystrokeSample {
+            key: "d".into(),
+            prev_key: None,
+            dwell_ms: 54.0,
+            flight_ms: 290.0,
+        },
+        KeystrokeSample {
+            key: "UP".into(),
+            prev_key: Some("d".into()),
+            dwell_ms: 72.0,
+            flight_ms: 360.0,
+        },
+        KeystrokeSample {
+            key: "w".into(),
+            prev_key: Some("UP".into()),
+            dwell_ms: 61.0,
+            flight_ms: 315.0,
+        },
+        KeystrokeSample {
+            key: "SPACE".into(),
+            prev_key: Some("w".into()),
+            dwell_ms: 59.0,
+            flight_ms: 410.0,
+        },
+        KeystrokeSample {
+            key: "d".into(),
+            prev_key: Some("SPACE".into()),
+            dwell_ms: 49.0,
+            flight_ms: 265.0,
+        },
     ];
     let cal = HabitCalibration::fit(&samples).unwrap();
     let mut engine = HumanMotorEngine::new(cal, 2026);
 
-    let queue = engine.build_dispatch_queue(&["d".into(), "UP".into(), "w".into(), "SPACE".into()], 10);
+    let queue =
+        engine.build_dispatch_queue(&["d".into(), "UP".into(), "w".into(), "SPACE".into()], 10);
     assert_eq!(queue.len(), 10);
     assert_eq!(queue[0].offset_seconds, 0.0);
 
@@ -172,6 +200,8 @@ fn authorized_window_controller_enforces_explicit_confirmation_gate() {
         dwell_duration: 0.06,
         inter_action_delay: 0.35,
         pointer_delta: (0, 0),
+        pointer_target: None,
+        mouse_button: None,
     };
     assert!(gate.dispatch(&action, &step).is_ok());
 }

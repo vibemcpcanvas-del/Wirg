@@ -408,12 +408,15 @@ pub struct RunnerRuntime {
     pub total_dispatched: AtomicUsize,
     pub safety_gate: Mutex<Option<Arc<dyn SafetyGateAdapter>>>,
     pub latest_signals: Mutex<BTreeMap<String, f64>>,
+    pub hid_controller: Mutex<Option<Arc<crate::hid_bridge::SerialHidControllerAdapter>>>,
     pending_hook_keys: Mutex<VecDeque<String>>,
     worker_active: Arc<AtomicBool>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     observers: Mutex<(Option<DispatchObserver>, Option<StateObserver>)>,
     #[cfg(target_os = "windows")]
     hook_guard: Mutex<Option<crate::win32_io::win32_native::GlobalHookGuard>>,
+    #[cfg(target_os = "windows")]
+    raw_input_listener: Mutex<Option<crate::raw_input_guard::RawInputListenerGuard>>,
 }
 
 impl RunnerRuntime {
@@ -435,12 +438,15 @@ impl RunnerRuntime {
             total_dispatched: AtomicUsize::new(0),
             safety_gate: Mutex::new(None),
             latest_signals: Mutex::new(BTreeMap::new()),
+            hid_controller: Mutex::new(None),
             pending_hook_keys: Mutex::new(VecDeque::with_capacity(16)),
             worker_active: Arc::new(AtomicBool::new(false)),
             worker_handle: Mutex::new(None),
             observers: Mutex::new((None, None)),
             #[cfg(target_os = "windows")]
             hook_guard: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            raw_input_listener: Mutex::new(None),
         })
     }
 
@@ -568,6 +574,141 @@ impl RunnerRuntime {
         {
             false
         }
+    }
+
+    pub fn hid_link_status(&self) -> crate::hid_bridge::HidLinkStatus {
+        let adapter = self
+            .hid_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(adapter) = adapter else {
+            return crate::hid_bridge::HidLinkStatus {
+                connected: false,
+                detail: "Not connected".into(),
+            };
+        };
+        let mut status = adapter.status();
+        #[cfg(target_os = "windows")]
+        {
+            let raw_ready = self
+                .raw_input_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|listener| listener.is_active())
+                .unwrap_or(false);
+            if status.connected && !raw_ready {
+                status.connected = false;
+                status.detail = "Serial connected · Raw Input unavailable".into();
+            } else if raw_ready {
+                status.detail = "USB HID · Raw Input isolated".into();
+            }
+        }
+        status
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn attach_hid_controller(
+        self: &Arc<Self>,
+        adapter: Arc<crate::hid_bridge::SerialHidControllerAdapter>,
+        guard: crate::raw_input_guard::RawInputGuard,
+    ) -> Result<(), String> {
+        self.pause();
+        if let Some(previous) = self
+            .hid_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = previous.emergency_release_all();
+        }
+        if let Some(listener) = self
+            .raw_input_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            listener.stop();
+        }
+        crate::win32_io::win32_native::set_raw_input_attribution_active(false);
+        adapter.ping().map_err(|error| error.to_string())?;
+        let runtime = Arc::downgrade(self);
+        let event_guard = guard.clone();
+        let listener = crate::raw_input_guard::RawInputListenerGuard::start(move |event| {
+            let Some(runtime) = runtime.upgrade() else {
+                return;
+            };
+            let crate::raw_input_guard::Attribution::HumanInput(virtual_key) =
+                event_guard.classify(event)
+            else {
+                return;
+            };
+            if runtime.authority.state() != AuthorityState::Armed {
+                return;
+            }
+            runtime.process_human_input(virtual_key, now_seconds());
+            let controller = runtime
+                .hid_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned();
+            if let Some(controller) = controller {
+                let _ = controller.emergency_release_all();
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        crate::win32_io::win32_native::set_raw_input_attribution_active(true);
+        *self
+            .hid_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(adapter);
+        *self
+            .raw_input_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(listener);
+        self.notify_state();
+        Ok(())
+    }
+
+    pub fn detach_hid_controller(&self) {
+        self.pause();
+        crate::win32_io::win32_native::set_raw_input_attribution_active(false);
+        if let Some(listener) = self
+            .raw_input_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            listener.stop();
+        }
+        if let Some(adapter) = self
+            .hid_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = adapter.emergency_release_all();
+        }
+        self.notify_state();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn attach_hid_controller(
+        &self,
+        _adapter: Arc<crate::hid_bridge::SerialHidControllerAdapter>,
+        _guard: crate::raw_input_guard::RawInputGuard,
+    ) -> Result<(), String> {
+        Err("USB HID device attribution requires Windows Raw Input".into())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn detach_hid_controller(&self) {
+        self.hid_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     pub fn install_global_hotkeys(self: &Arc<Self>) {
@@ -766,6 +907,21 @@ impl RunnerRuntime {
     }
 
     fn run_loop(self: Arc<Self>) {
+        #[cfg(target_os = "windows")]
+        let windows_controller =
+            crate::win32_io::win32_native::Win32SendInputController::with_motor(Arc::clone(
+                &self.motor,
+            ));
+        #[cfg(all(not(target_os = "windows"), feature = "native-io"))]
+        let cross_platform_controller = if self.target_snapshot().mode == TargetMode::Windows {
+            Some(
+                crate::platform_io::native_enigo::CrossPlatformEnigoController::with_motor(
+                    Arc::clone(&self.motor),
+                ),
+            )
+        } else {
+            None
+        };
         let mut last_fired: HashMap<usize, Instant> = HashMap::new();
         let mut next_jittered_wait: HashMap<usize, f64> = HashMap::new();
         let mut rule_key_cursor: HashMap<usize, usize> = HashMap::new();
@@ -908,15 +1064,18 @@ impl RunnerRuntime {
 
             if let Some(GateDecision::Halt { source, reason, .. }) = self.evaluate_safety_gate() {
                 self.authority.fail_closed();
-                self.worker_active.store(false, Ordering::Release);
-                *self
-                    .last_status_detail
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = if source.trim().is_empty() {
+                let detail = if source.trim().is_empty() {
                     format!("Safety gate halted: {reason}")
                 } else {
                     format!("Safety gate {source} halted: {reason}")
                 };
+                self.breaker.trip(detail.clone());
+                self.worker_active.store(false, Ordering::Release);
+                self.set_hook_armed(false);
+                *self
+                    .last_status_detail
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = detail;
                 self.notify_state();
                 break;
             }
@@ -937,6 +1096,8 @@ impl RunnerRuntime {
                 dwell_duration: (dwell_ms as f64) / 1000.0,
                 inter_action_delay: (flight_ms as f64) / 1000.0,
                 pointer_delta: (0, 0),
+                pointer_target: None,
+                mouse_button: None,
             };
 
             let press_started_at = Instant::now();
@@ -945,19 +1106,35 @@ impl RunnerRuntime {
                 TargetMode::Windows => {
                     #[cfg(target_os = "windows")]
                     {
-                        let controller = AuthorizedWindowController {
-                            authorized_title: target.title.clone(),
-                            explicitly_confirmed: target.confirmed,
-                            sensor: crate::win32_io::win32_native::Win32SensorAdapter,
-                            inner: crate::win32_io::win32_native::Win32SendInputController,
-                        };
-                        controller.dispatch(&action, &step)
+                        let hid_controller = self
+                            .hid_controller
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(controller) = hid_controller {
+                            let authorized = AuthorizedWindowController {
+                                authorized_title: target.title.clone(),
+                                explicitly_confirmed: target.confirmed,
+                                sensor: crate::win32_io::win32_native::Win32SensorAdapter,
+                                inner: controller,
+                            };
+                            authorized.dispatch(&action, &step)
+                        } else {
+                            let controller = AuthorizedWindowController {
+                                authorized_title: target.title.clone(),
+                                explicitly_confirmed: target.confirmed,
+                                sensor: crate::win32_io::win32_native::Win32SensorAdapter,
+                                inner: windows_controller.clone(),
+                            };
+                            controller.dispatch(&action, &step)
+                        }
                     }
                     #[cfg(all(not(target_os = "windows"), feature = "native-io"))]
                     {
-                        match crate::platform_io::native_enigo::CrossPlatformEnigoController::new() {
-                            Ok(controller) => controller.dispatch(&action, &step),
-                            Err(err) => Err(IoError::InjectionFailed(err)),
+                        match cross_platform_controller.as_ref() {
+                            Some(Ok(controller)) => controller.dispatch(&action, &step),
+                            Some(Err(err)) => Err(IoError::InjectionFailed(err.clone())),
+                            None => Err(IoError::UnsupportedPlatform),
                         }
                     }
                     #[cfg(all(not(target_os = "windows"), not(feature = "native-io")))]
@@ -1198,7 +1375,10 @@ mod tests {
 
         rt.process_human_input(None, 13.0);
         assert_eq!(rt.authority.deadline(), Some(17.0));
-        assert_eq!(rt.authority.advance(16.99), AuthorityState::HumanTakeoverDebounce);
+        assert_eq!(
+            rt.authority.advance(16.99),
+            AuthorityState::HumanTakeoverDebounce
+        );
         assert_eq!(rt.authority.advance(17.0), AuthorityState::HandoffCooldown);
 
         rt.process_human_input(None, 17.25);
@@ -1269,6 +1449,8 @@ mod tests {
 
         assert!(rt.sandbox.dispatched_actions().is_empty());
         assert!(!rt.worker_active.load(Ordering::Acquire));
+        assert!(rt.breaker.is_tripped());
+        assert_eq!(rt.authority.state(), AuthorityState::Disarmed);
         assert!(rt.status_detail().contains("Safety gate"));
         rt.pause();
     }

@@ -78,6 +78,36 @@ _SPECIAL_KEY_CODES = {
     "RIGHT": 0x27,
     "CAPS_LOCK": 0x14,
     "PAUSE": 0x13,
+    "LSHIFT": 0xA0,
+    "RSHIFT": 0xA1,
+    "LCTRL": 0xA2,
+    "RCTRL": 0xA3,
+    "LALT": 0xA4,
+    "RALT": 0xA5,
+    "LWIN": 0x5B,
+    "RWIN": 0x5C,
+    "MENU": 0x5D,
+    "PRINT_SCREEN": 0x2C,
+    "SCROLL_LOCK": 0x91,
+    "NUM_LOCK": 0x90,
+    "NUMPAD_ENTER": 0x0D,
+    "NUMPAD_MUL": 0x6A,
+    "NUMPAD_ADD": 0x6B,
+    "NUMPAD_SUB": 0x6D,
+    "NUMPAD_DEC": 0x6E,
+    "NUMPAD_DIV": 0x6F,
+    **{f"NUMPAD{digit}": 0x60 + digit for digit in range(10)},
+    "GRAVE": 0xC0,
+    "MINUS": 0xBD,
+    "EQUAL": 0xBB,
+    "LBRACKET": 0xDB,
+    "RBRACKET": 0xDD,
+    "BACKSLASH": 0xDC,
+    "SEMICOLON": 0xBA,
+    "APOSTROPHE": 0xDE,
+    "COMMA": 0xBC,
+    "PERIOD": 0xBE,
+    "SLASH": 0xBF,
 }
 _SPECIAL_PYNPUT_NAMES = {
     "SPACE": "space",
@@ -100,6 +130,36 @@ _SPECIAL_PYNPUT_NAMES = {
     "RIGHT": "right",
     "CAPS_LOCK": "caps_lock",
     "PAUSE": "pause",
+    "LSHIFT": "shift_l",
+    "RSHIFT": "shift_r",
+    "LCTRL": "ctrl_l",
+    "RCTRL": "ctrl_r",
+    "LALT": "alt_l",
+    "RALT": "alt_r",
+    "LWIN": "cmd",
+    "RWIN": "cmd_r",
+    "MENU": "menu",
+    "PRINT_SCREEN": "print_screen",
+    "SCROLL_LOCK": "scroll_lock",
+    "NUM_LOCK": "num_lock",
+    "NUMPAD_ENTER": "enter",
+    "NUMPAD_MUL": "multiply",
+    "NUMPAD_ADD": "add",
+    "NUMPAD_SUB": "subtract",
+    "NUMPAD_DEC": "decimal",
+    "NUMPAD_DIV": "divide",
+    **{f"NUMPAD{digit}": f"{digit}" for digit in range(10)},
+    "GRAVE": "`",
+    "MINUS": "-",
+    "EQUAL": "=",
+    "LBRACKET": "[",
+    "RBRACKET": "]",
+    "BACKSLASH": "\\",
+    "SEMICOLON": ";",
+    "APOSTROPHE": "'",
+    "COMMA": ",",
+    "PERIOD": ".",
+    "SLASH": "/",
 }
 _TRACKED_KEY_NAMES = ("W", "A", "S", "D", "Q", "E", "R", "F", "SHIFT", "SPACE", "ENTER")
 _ACTION_NAMES = frozenset(ACTIONS) - {"WAIT", "NOISE"}
@@ -117,6 +177,18 @@ def normalize_key_name(value: object) -> str:
     name = value.strip().upper()
     if not name:
         raise ValueError("key must not be empty")
+    if "+" in name and name != "+":
+        return normalize_key_chord(name)
+    punctuation = {
+        "`": "GRAVE", "~": "GRAVE", "-": "MINUS", "_": "MINUS",
+        "+": "EQUAL", "=": "EQUAL", "[": "LBRACKET", "{": "LBRACKET",
+        "]": "RBRACKET", "}": "RBRACKET", "\\": "BACKSLASH", "|": "BACKSLASH",
+        ";": "SEMICOLON", ":": "SEMICOLON", "'": "APOSTROPHE", '"': "APOSTROPHE",
+        ",": "COMMA", "<": "COMMA", ".": "PERIOD", ">": "PERIOD",
+        "/": "SLASH", "?": "SLASH",
+    }
+    if name in punctuation:
+        return punctuation[name]
     if name in _SPECIAL_KEY_CODES:
         return name
     if re.fullmatch(r"[A-Z]", name):
@@ -128,8 +200,73 @@ def normalize_key_name(value: object) -> str:
     raise ValueError(f"unsupported key: {value!r}")
 
 
+def normalize_key_chord(value: str) -> str:
+    parts = [part.strip() for part in value.split("+")]
+    if not 2 <= len(parts) <= 4 or any(not part for part in parts):
+        raise ValueError(f"unsupported key chord: {value!r}")
+    modifiers: set[str] = set()
+    modifier_identities: set[str] = set()
+    main_key: str | None = None
+    for part in parts:
+        canonical = normalize_key_name_single(part)
+        if canonical in {"SHIFT", "CTRL", "ALT", "LSHIFT", "RSHIFT", "LCTRL", "RCTRL", "LALT", "RALT"}:
+            identity = {
+                "SHIFT": "LSHIFT", "LSHIFT": "LSHIFT", "RSHIFT": "RSHIFT",
+                "CTRL": "LCTRL", "LCTRL": "LCTRL", "RCTRL": "RCTRL",
+                "ALT": "LALT", "LALT": "LALT", "RALT": "RALT",
+            }[canonical]
+            if identity in modifier_identities:
+                raise ValueError(f"duplicate modifier in key chord: {value!r}")
+            modifier_identities.add(identity)
+            modifiers.add(canonical)
+        elif main_key is None:
+            main_key = canonical
+        else:
+            raise ValueError(f"key chord must contain one non-modifier key: {value!r}")
+    if main_key is None:
+        raise ValueError(f"key chord must contain one non-modifier key: {value!r}")
+    ordered = [
+        modifier
+        for modifier in ("CTRL", "LCTRL", "RCTRL", "ALT", "LALT", "RALT", "SHIFT", "LSHIFT", "RSHIFT")
+        if modifier in modifiers
+    ]
+    ordered.append(main_key)
+    return "+".join(ordered)
+
+
+def normalize_key_name_single(value: str) -> str:
+    name = value.strip().upper()
+    if not name:
+        raise ValueError("key must not be empty")
+    punctuation = {
+        "`": "GRAVE", "~": "GRAVE", "-": "MINUS", "_": "MINUS",
+        "+": "EQUAL", "=": "EQUAL", "[": "LBRACKET", "{": "LBRACKET",
+        "]": "RBRACKET", "}": "RBRACKET", "\\": "BACKSLASH", "|": "BACKSLASH",
+        ";": "SEMICOLON", ":": "SEMICOLON", "'": "APOSTROPHE", '"': "APOSTROPHE",
+        ",": "COMMA", "<": "COMMA", ".": "PERIOD", ">": "PERIOD",
+        "/": "SLASH", "?": "SLASH",
+    }
+    if name in punctuation:
+        return punctuation[name]
+    if name in _SPECIAL_KEY_CODES:
+        return name
+    if re.fullmatch(r"[A-Z]", name):
+        return name.lower()
+    if re.fullmatch(r"[0-9]", name):
+        return name
+    if re.fullmatch(r"F(?:[1-9]|1[0-2])", name):
+        return name
+    raise ValueError(f"unsupported key: {value!r}")
+
+
+def key_chord_parts(value: object) -> tuple[str, ...]:
+    return tuple(normalize_key_name(value).split("+"))
+
+
 def key_to_vk(value: object) -> int:
     name = normalize_key_name(value)
+    if "+" in name:
+        raise ValueError("key chord does not have a single virtual-key code")
     if name in _SPECIAL_KEY_CODES:
         return _SPECIAL_KEY_CODES[name]
     if len(name) == 1 and name.isalpha():
@@ -284,9 +421,16 @@ class KeymapConfig:
         shutdown_key = normalize_key_name(self.shutdown_key)
         if key_to_vk(arm_key) == key_to_vk(shutdown_key):
             raise ValueError("arm_toggle_key and shutdown_key must be different")
-        reserved_vks = {key_to_vk(key) for key in normalized_actions.values()}
-        reserved_vks.update(key_to_vk(key) for key in normalized_noise)
-        if key_to_vk(arm_key) in reserved_vks or key_to_vk(shutdown_key) in reserved_vks:
+        reserved_vks = {
+            normalize_virtual_key(key_to_vk(part))
+            for key in (*normalized_actions.values(), *normalized_noise)
+            for part in key_chord_parts(key)
+        }
+        arm_vk = normalize_virtual_key(key_to_vk(arm_key))
+        shutdown_vk = normalize_virtual_key(key_to_vk(shutdown_key))
+        if arm_vk == shutdown_vk:
+            raise ValueError("arm_toggle_key and shutdown_key must be different")
+        if arm_vk in reserved_vks or shutdown_vk in reserved_vks:
             raise ValueError("control hotkeys must not overlap action_keys or noise_keys")
         object.__setattr__(self, "arm_toggle_key", arm_key)
         object.__setattr__(self, "shutdown_key", shutdown_key)
@@ -294,6 +438,8 @@ class KeymapConfig:
         normalized_tracked = _normalize_key_sequence(self.tracked_keys, "tracked_keys")
         if len(normalized_tracked) != KEYBOARD_DIM:
             raise ValueError(f"tracked_keys must contain exactly {KEYBOARD_DIM} keys")
+        if any("+" in key for key in normalized_tracked):
+            raise ValueError("tracked_keys must contain single keys")
         object.__setattr__(self, "tracked_keys", normalized_tracked)
 
         rules = _normalize_input_rules(self.input_rules)
@@ -324,11 +470,11 @@ class KeymapConfig:
 
     @property
     def action_vks(self) -> Mapping[str, int]:
-        return MappingProxyType({action: key_to_vk(key) for action, key in self.action_keys.items()})
+        return MappingProxyType({action: key_to_vk(key_chord_parts(key)[-1]) for action, key in self.action_keys.items()})
 
     @property
     def noise_vks(self) -> tuple[int, ...]:
-        return tuple(key_to_vk(key) for key in self.noise_keys)
+        return tuple(key_to_vk(key_chord_parts(key)[-1]) for key in self.noise_keys)
 
     @property
     def tracked_vks(self) -> tuple[int, ...]:
@@ -350,7 +496,15 @@ class KeymapConfig:
             *self.noise_keys,
             *self.tracked_keys,
         )
-        return next((name for name in names if key_to_vk(name) == virtual_key), None)
+        return next(
+            (
+                key_chord_parts(name)[-1]
+                for name in names
+                if normalize_virtual_key(key_to_vk(key_chord_parts(name)[-1]))
+                == normalize_virtual_key(virtual_key)
+            ),
+            None,
+        )
 
     def to_mapping(self) -> dict[str, object]:
         result: dict[str, object] = {

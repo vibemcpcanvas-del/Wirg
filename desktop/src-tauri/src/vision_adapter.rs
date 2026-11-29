@@ -240,7 +240,10 @@ impl HttpWatcherGateAdapter {
         let resp = self
             .client
             .post(format!("{}/api/predict", self.base_url))
-            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
             .body(body)
             .send()
             .map_err(|e| GateAdapterError::Unreachable(e.to_string()))?;
@@ -333,7 +336,8 @@ mod tests {
 
     #[test]
     fn parses_watcher_status_and_predict_without_fixed_dims() {
-        let status_json = r#"{"status":"online","service":"SCHALE Tactical Tracking Server","version":"1.0.0"}"#;
+        let status_json =
+            r#"{"status":"online","service":"SCHALE Tactical Tracking Server","version":"1.0.0"}"#;
         let parsed: VisionServerStatus = serde_json::from_str(status_json).unwrap();
         assert_eq!(parsed.status, "online");
 

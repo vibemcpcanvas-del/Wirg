@@ -9,9 +9,10 @@ name = "adaptive_runner_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["native-io"]
+default = ["native-io", "hardware-hid"]
 # Enable live cross-platform OS input injection & human-override hook (Linux X11/uinput, Windows SendInput, macOS CGEvent).
 native-io = ["dep:enigo", "dep:rdev"]
+hardware-hid = ["dep:serialport"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -26,6 +27,7 @@ keyring = "3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 enigo = { version = "0.2", optional = true }
 rdev = { version = "0.5", optional = true }
+serialport = { version = "4", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

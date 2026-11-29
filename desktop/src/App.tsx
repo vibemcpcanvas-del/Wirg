@@ -12,17 +12,20 @@ import {
   AdapterStatusItem,
   AssistantStatus,
   ExecutedKeyEvent,
+  HidSerialPortItem,
   InputRule,
   Project,
   QueuedInputItem,
   RuntimeSnapshot,
   WindowTarget,
   configureTarget,
+  connectHidAdapter,
   createProject,
   deleteProject,
   enumerateWindows,
   exportProjectJson,
   getAdapterStatus,
+  getHidSerialPorts,
   getAssistantStatus,
   getRuntimeSnapshot,
   importProjectJson,
@@ -90,6 +93,9 @@ export default function App() {
   const [editingTitle, setEditingTitle] = useState<string>("");
 
   const [adapters, setAdapters] = useState<AdapterStatusItem[]>([]);
+  const [hidPorts, setHidPorts] = useState<HidSerialPortItem[]>([]);
+  const [selectedHidPort, setSelectedHidPort] = useState<string>("");
+  const [hidConnecting, setHidConnecting] = useState<boolean>(false);
   const [queue, setQueue] = useState<QueuedInputItem[]>([]);
   const [recentEvents, setRecentEvents] = useState<ExecutedKeyEvent[]>([]);
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot | null>(null);
@@ -182,12 +188,13 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [loaded, winList, aStatus, snap, adapterList] = await Promise.all([
+        const [loaded, winList, aStatus, snap, adapterList, serialPorts] = await Promise.all([
           listProjects(),
           enumerateWindows(),
           getAssistantStatus(),
           getRuntimeSnapshot(),
           getAdapterStatus(),
+          getHidSerialPorts(),
         ]);
         const effectiveWindows = winList.length > 0 ? winList : windows;
         if (winList.length > 0) setWindows(winList);
@@ -199,6 +206,8 @@ export default function App() {
         setSnapshot(snap);
         setRecentEvents(snap.recent_events ?? []);
         setAdapters(adapterList);
+        setHidPorts(serialPorts);
+        setSelectedHidPort(serialPorts[0]?.port_name ?? "");
       } catch (err) {
         setErrorText(String(err));
       }
@@ -238,24 +247,49 @@ export default function App() {
   }, [activeId]);
 
   useEffect(() => {
-    if (!running) return;
     const poll = window.setInterval(() => {
       void (async () => {
         try {
-          const [snap, adapterList] = await Promise.all([
-            getRuntimeSnapshot(),
-            getAdapterStatus(),
-          ]);
-          setSnapshot(snap);
-          setRecentEvents(snap.recent_events ?? []);
+          const adapterList = await getAdapterStatus();
           setAdapters(adapterList);
+          if (running) {
+            const snap = await getRuntimeSnapshot();
+            setSnapshot(snap);
+            setRecentEvents(snap.recent_events ?? []);
+          }
         } catch {
           // ignore transient poll failures
         }
       })();
-    }, 650);
+    }, running ? 650 : 2500);
     return () => window.clearInterval(poll);
   }, [running]);
+
+  async function refreshHidPorts() {
+    try {
+      const ports = await getHidSerialPorts();
+      setHidPorts(ports);
+      if (!ports.some((port) => port.port_name === selectedHidPort)) {
+        setSelectedHidPort(ports[0]?.port_name ?? "");
+      }
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  }
+
+  async function handleConnectHid() {
+    if (!selectedHidPort || hidConnecting) return;
+    setHidConnecting(true);
+    try {
+      await connectHidAdapter(selectedHidPort);
+      setAdapters(await getAdapterStatus());
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    } finally {
+      setHidConnecting(false);
+    }
+  }
 
   async function persistMessages(projectId: string, nextMessages: ChatItem[]) {
     setMessages(nextMessages);
@@ -949,7 +983,16 @@ export default function App() {
       <div className="flex-1 flex min-h-0">
         {/* Left Primary Canvas */}
         <main className="flex-1 flex flex-col justify-between p-6 border-r border-zinc-800/90 min-w-0 overflow-y-auto gap-5">
-          <AdapterStrip adapters={adapters} snapshot={snapshot} />
+          <AdapterStrip
+            adapters={adapters}
+            snapshot={snapshot}
+            hidPorts={hidPorts}
+            selectedHidPort={selectedHidPort}
+            hidConnecting={hidConnecting || running}
+            onSelectHidPort={setSelectedHidPort}
+            onRefreshHidPorts={() => void refreshHidPorts()}
+            onConnectHid={() => void handleConnectHid()}
+          />
           <KeyboardReactor
             activeKey={activeKey}
             isWindowsTarget={isWindowsTarget}

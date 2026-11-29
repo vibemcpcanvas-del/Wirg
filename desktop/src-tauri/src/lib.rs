@@ -1,10 +1,13 @@
 pub mod authority;
 pub mod commands;
+pub mod hid_bridge;
+pub mod hid_usage;
 pub mod integrity;
 pub mod llm;
 pub mod motor;
 pub mod platform_io;
 pub mod project_store;
+pub mod raw_input_guard;
 pub mod rules;
 pub mod runner;
 pub mod telemetry_adapter;
@@ -82,6 +85,9 @@ pub fn run() {
             commands::enumerate_windows,
             commands::configure_target,
             commands::get_adapter_status,
+            commands::get_hid_serial_ports,
+            commands::connect_hid_adapter,
+            commands::disconnect_hid_adapter,
             commands::get_platform_capabilities,
             commands::preview_input_queue,
             commands::record_habit_calibration,

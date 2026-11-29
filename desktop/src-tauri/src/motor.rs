@@ -4,9 +4,11 @@
 //! - Flash & Hogan minimum-jerk curved mouse trajectory generator
 
 use crate::integrity::{IntegrityCritic, IntegrityTelemetry};
+use crate::rules::{chord_key_names, normalize_key_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
+use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeystrokeSample {
@@ -117,6 +119,138 @@ pub struct PointerStep {
     pub dt_ms: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandZone {
+    LeftHand,
+    RightHand,
+    EitherThumb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalKeySpec {
+    pub x_u: f64,
+    pub y_u: f64,
+    pub width_u: f64,
+    pub hand: HandZone,
+    pub finger_id: u8,
+}
+
+pub const KEY_PITCH_MM: f64 = 19.05;
+pub const ANSI_104_KEY_NAMES: [&str; 104] = [
+    "ESC",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "GRAVE",
+    "MINUS",
+    "EQUAL",
+    "BACKSPACE",
+    "TAB",
+    "Q",
+    "W",
+    "E",
+    "R",
+    "T",
+    "Y",
+    "U",
+    "I",
+    "O",
+    "P",
+    "LBRACKET",
+    "RBRACKET",
+    "BACKSLASH",
+    "CAPS_LOCK",
+    "A",
+    "S",
+    "D",
+    "F",
+    "G",
+    "H",
+    "J",
+    "K",
+    "L",
+    "SEMICOLON",
+    "APOSTROPHE",
+    "ENTER",
+    "LSHIFT",
+    "Z",
+    "X",
+    "C",
+    "V",
+    "B",
+    "N",
+    "M",
+    "COMMA",
+    "PERIOD",
+    "SLASH",
+    "RSHIFT",
+    "LCTRL",
+    "LWIN",
+    "LALT",
+    "SPACE",
+    "RALT",
+    "RWIN",
+    "MENU",
+    "RCTRL",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "PRINT_SCREEN",
+    "SCROLL_LOCK",
+    "PAUSE",
+    "INSERT",
+    "HOME",
+    "PAGE_UP",
+    "DELETE",
+    "END",
+    "PAGE_DOWN",
+    "UP",
+    "LEFT",
+    "DOWN",
+    "RIGHT",
+    "NUM_LOCK",
+    "NUMPAD_DIV",
+    "NUMPAD_MUL",
+    "NUMPAD_SUB",
+    "NUMPAD7",
+    "NUMPAD8",
+    "NUMPAD9",
+    "NUMPAD_ADD",
+    "NUMPAD4",
+    "NUMPAD5",
+    "NUMPAD6",
+    "NUMPAD1",
+    "NUMPAD2",
+    "NUMPAD3",
+    "NUMPAD_ENTER",
+    "NUMPAD0",
+    "NUMPAD_DEC",
+];
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum MotorError {
+    #[error("pointer target width must be finite and positive")]
+    InvalidTargetWidth,
+    #[error("pointer DPI must be finite and positive")]
+    InvalidDpi,
+}
+
 /// Deterministic PRNG (SplitMix64) so motor generation is reproducible in tests.
 #[derive(Debug, Clone)]
 struct Rng {
@@ -213,6 +347,7 @@ pub struct HumanMotorEngine {
     recent_dwells_ms: VecDeque<f64>,
     recent_distances: VecDeque<f64>,
     recent_keys: VecDeque<String>,
+    last_input_was_mouse: bool,
 }
 
 impl HumanMotorEngine {
@@ -227,6 +362,7 @@ impl HumanMotorEngine {
             recent_dwells_ms: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
             recent_distances: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
             recent_keys: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
+            last_input_was_mouse: false,
         }
     }
 
@@ -245,7 +381,9 @@ impl HumanMotorEngine {
         self.tempo_state =
             (0.68 * self.tempo_state + 0.32 * self.rng.next_gaussian()).clamp(-1.8, 1.8);
 
-        let key_lower = key.to_ascii_lowercase();
+        let key_lower = normalize_key_name(key)
+            .map(|canonical| canonical.to_ascii_lowercase())
+            .unwrap_or_else(|_| key.to_ascii_lowercase());
         let base_dwell = self
             .calibration
             .per_key_dwell_ms
@@ -301,6 +439,35 @@ impl HumanMotorEngine {
         );
         let mut flight = self.rng.soft_reflect(flight_raw, 85.0, 2800.0);
 
+        let previous_spec = self.last_key.as_deref().and_then(physical_key_spec);
+        let current_spec = physical_key_spec(&key_lower);
+        let same_finger = previous_spec
+            .zip(current_spec)
+            .map(|(previous, current)| previous.finger_id == current.finger_id)
+            .unwrap_or(false);
+        let alternating_hands = previous_spec
+            .zip(current_spec)
+            .map(|(previous, current)| {
+                matches!(
+                    (previous.hand, current.hand),
+                    (HandZone::LeftHand, HandZone::RightHand)
+                        | (HandZone::RightHand, HandZone::LeftHand)
+                )
+            })
+            .unwrap_or(false);
+        if same_finger && self.last_key.as_deref() != Some(key_lower.as_str()) {
+            flight *= 1.18 + 0.14 * self.rng.next_unit();
+        } else if alternating_hands {
+            flight *= 0.82 + 0.10 * self.rng.next_unit();
+        }
+        if self.last_input_was_mouse
+            && current_spec
+                .map(|spec| spec.hand == HandZone::RightHand)
+                .unwrap_or(false)
+        {
+            flight += self.sample_hand_transfer_ms();
+        }
+
         (dwell, flight) = self.mutate_timing(&key_lower, dwell, flight, phys_dist, max_duration_ms);
 
         if let Some(limit) = max_duration_ms {
@@ -317,6 +484,7 @@ impl HumanMotorEngine {
             .as_deref()
             .map(|p| p != key_lower)
             .unwrap_or(false)
+            && !same_finger
             && self.rng.next_unit() < 0.28
         {
             (dwell * (0.12 + 0.15 * self.rng.next_unit())).round() as u32
@@ -326,7 +494,57 @@ impl HumanMotorEngine {
 
         self.push_history(key_lower.clone(), dwell, flight, phys_dist);
         self.last_key = Some(key_lower);
+        self.last_input_was_mouse = false;
         (dwell.round() as u32, flight.round() as u32, rollover)
+    }
+
+    pub fn sample_mouse_click_dwell_ms(&mut self) -> u32 {
+        self.rng
+            .next_lognormal(72.0, 18.0)
+            .clamp(28.0, 180.0)
+            .round() as u32
+    }
+
+    pub fn hand_transfer_to_mouse_ms(&mut self) -> u32 {
+        let is_right_hand = self
+            .last_key
+            .as_deref()
+            .and_then(physical_key_spec)
+            .map(|spec| spec.hand == HandZone::RightHand)
+            .unwrap_or(false);
+        self.last_input_was_mouse = true;
+        if is_right_hand {
+            self.sample_hand_transfer_ms().round() as u32
+        } else {
+            0
+        }
+    }
+
+    pub fn plan_mouse_movement(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        target_width_px: f64,
+        dpi: f64,
+    ) -> Result<Vec<PointerStep>, MotorError> {
+        if !target_width_px.is_finite() || target_width_px <= 0.0 {
+            return Err(MotorError::InvalidTargetWidth);
+        }
+        if !dpi.is_finite() || dpi <= 0.0 {
+            return Err(MotorError::InvalidDpi);
+        }
+        let dpi_scale = dpi / 96.0;
+        let amplitude = ((dx as f64).hypot(dy as f64)) * dpi_scale;
+        let width = target_width_px * dpi_scale;
+        let index_of_difficulty = (amplitude / width + 1.0).log2();
+        let base_duration = 50.0 + 145.0 * index_of_difficulty;
+        let transfer = self.hand_transfer_to_mouse_ms() as f64;
+        let duration = (base_duration + transfer).round().clamp(60.0, 2400.0) as u32;
+        Ok(self.generate_mouse_trajectory(dx, dy, duration))
+    }
+
+    fn sample_hand_transfer_ms(&mut self) -> f64 {
+        self.rng.next_lognormal(240.0, 55.0).clamp(100.0, 650.0)
     }
 
     /// Evaluates candidate `(dwell_ms, flight_ms)` against the B1-B5 benchmark critic over the
@@ -373,7 +591,7 @@ impl HumanMotorEngine {
             .unwrap_or(2800.0)
             .max(85.0);
 
-        for _attempt in 0..4 {
+        for _attempt in 0..8 {
             // A log-normal multiplicative perturbation grows smoothly as the margin approaches a
             // danger boundary. The shared factor preserves a mild negative dwell-flight relation.
             let sigma = 0.014 + 0.20 * pressure;
@@ -564,8 +782,8 @@ impl HumanMotorEngine {
             return Vec::new();
         }
         let dist = ((target_dx as f64).powi(2) + (target_dy as f64).powi(2)).sqrt();
-        let clamped_duration = duration_ms.clamp(60, 1800) as f64;
-        let step_count = ((clamped_duration / 8.0).round() as usize).clamp(8, 120);
+        let clamped_duration = duration_ms.clamp(60, 2400) as f64;
+        let step_count = ((clamped_duration / 8.0).round() as usize).clamp(8, 160);
 
         // Perpendicular quadratic Bezier control point for natural human arc curvature.
         let arc_sign = if self.rng.next_unit() < 0.5 {
@@ -584,13 +802,48 @@ impl HumanMotorEngine {
         let mut prev_y = 0i32;
         let base_dt = clamped_duration / step_count as f64;
 
+        let overshoot = if dist > 250.0 {
+            0.02 + 0.03 * self.rng.next_unit()
+        } else {
+            0.0
+        };
+        let overshoot_step = if overshoot > 0.0 {
+            ((step_count as f64 * 0.82).round() as usize).clamp(2, step_count - 1)
+        } else {
+            step_count
+        };
+
         for i in 1..=step_count {
-            let tau = i as f64 / step_count as f64;
+            let tau = if i <= overshoot_step {
+                i as f64 / overshoot_step as f64
+            } else {
+                (i - overshoot_step) as f64 / (step_count - overshoot_step) as f64
+            };
             // Minimum-jerk progress s(tau) = 10*t^3 - 15*t^4 + 6*t^5
             let s = tau.powi(3) * (10.0 - 15.0 * tau + 6.0 * tau * tau);
-            let omt = 1.0 - s;
-            let mut x = 2.0 * omt * s * cx + s * s * (target_dx as f64);
-            let mut y = 2.0 * omt * s * cy + s * s * (target_dy as f64);
+            let (end_x, end_y) = if overshoot > 0.0 && i <= overshoot_step {
+                (
+                    target_dx as f64 * (1.0 + overshoot),
+                    target_dy as f64 * (1.0 + overshoot),
+                )
+            } else {
+                (target_dx as f64, target_dy as f64)
+            };
+            let (start_x, start_y) = if i > overshoot_step {
+                (
+                    target_dx as f64 * (1.0 + overshoot),
+                    target_dy as f64 * (1.0 + overshoot),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let mut x = start_x + (end_x - start_x) * s;
+            let mut y = start_y + (end_y - start_y) * s;
+            if i <= overshoot_step {
+                let omt = 1.0 - s;
+                x += 2.0 * omt * s * (cx - target_dx as f64 * 0.5);
+                y += 2.0 * omt * s * (cy - target_dy as f64 * 0.5);
+            }
 
             // Subtle micro-tremor on interior steps only; endpoint stays exact.
             if i < step_count {
@@ -635,35 +888,174 @@ fn mean_and_std(values: &[f64]) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-fn qwerty_coords(key: &str) -> Option<(f64, f64)> {
-    match key.to_ascii_lowercase().as_str() {
-        "q" => Some((0.0, 1.0)),
-        "w" => Some((1.0, 1.0)),
-        "e" => Some((2.0, 1.0)),
-        "r" => Some((3.0, 1.0)),
-        "t" => Some((4.0, 1.0)),
-        "a" => Some((0.25, 2.0)),
-        "s" => Some((1.25, 2.0)),
-        "d" => Some((2.25, 2.0)),
-        "f" => Some((3.25, 2.0)),
-        "g" => Some((4.25, 2.0)),
-        "x" => Some((1.75, 3.0)),
-        "space" => Some((4.5, 4.0)),
-        "up" => Some((14.0, 3.0)),
-        "left" => Some((13.0, 4.0)),
-        "down" => Some((14.0, 4.0)),
-        "right" => Some((15.0, 4.0)),
+pub fn physical_key_spec(raw: &str) -> Option<PhysicalKeySpec> {
+    let canonical = normalize_key_name(raw).ok()?;
+    let mut key = chord_key_names(&canonical).ok()?.pop()?;
+    key = match key.as_str() {
+        "SHIFT" => "LSHIFT".into(),
+        "CTRL" => "LCTRL".into(),
+        "ALT" => "LALT".into(),
+        _ => key,
+    };
+    let (x_u, y_u, width_u) = key_position(&key)?;
+    let (hand, finger_id) = key_hand_and_finger(&key)?;
+    Some(PhysicalKeySpec {
+        x_u,
+        y_u,
+        width_u,
+        hand,
+        finger_id,
+    })
+}
+
+fn key_position(key: &str) -> Option<(f64, f64, f64)> {
+    if let Some(digit) = key
+        .chars()
+        .next()
+        .filter(|_| key.len() == 1)
+        .and_then(|c| c.to_digit(10))
+    {
+        return Some((if digit == 0 { 10.0 } else { digit as f64 }, 0.0, 1.0));
+    }
+    if let Some(letter) = key.chars().next().filter(|_| key.len() == 1) {
+        for (row, offset, y) in [
+            ("qwertyuiop", 1.5, 1.0),
+            ("asdfghjkl", 1.75, 2.0),
+            ("zxcvbnm", 2.25, 3.0),
+        ] {
+            if let Some(index) = row.find(letter) {
+                return Some((offset + index as f64, y, 1.0));
+            }
+        }
+        return None;
+    }
+    if let Some(number) = key
+        .strip_prefix('F')
+        .and_then(|value| value.parse::<u8>().ok())
+    {
+        return match number {
+            1 => Some((2.0, -1.25, 1.0)),
+            2 => Some((3.25, -1.25, 1.0)),
+            3 => Some((4.25, -1.25, 1.0)),
+            4 => Some((5.25, -1.25, 1.0)),
+            5 => Some((6.5, -1.25, 1.0)),
+            6 => Some((7.5, -1.25, 1.0)),
+            7 => Some((8.5, -1.25, 1.0)),
+            8 => Some((9.5, -1.25, 1.0)),
+            9 => Some((10.75, -1.25, 1.0)),
+            10 => Some((11.75, -1.25, 1.0)),
+            11 => Some((12.75, -1.25, 1.0)),
+            12 => Some((13.75, -1.25, 1.0)),
+            _ => None,
+        };
+    }
+    match key {
+        "ESC" => Some((0.0, -1.25, 1.0)),
+        "GRAVE" => Some((0.0, 0.0, 1.0)),
+        "MINUS" => Some((11.0, 0.0, 1.0)),
+        "EQUAL" => Some((12.0, 0.0, 1.0)),
+        "BACKSPACE" => Some((13.0, 0.0, 2.0)),
+        "TAB" => Some((0.0, 1.0, 1.5)),
+        "LBRACKET" => Some((11.5, 1.0, 1.0)),
+        "RBRACKET" => Some((12.5, 1.0, 1.0)),
+        "BACKSLASH" => Some((13.5, 1.0, 1.5)),
+        "CAPS_LOCK" => Some((0.0, 2.0, 1.75)),
+        "SEMICOLON" => Some((10.75, 2.0, 1.0)),
+        "APOSTROPHE" => Some((11.75, 2.0, 1.0)),
+        "ENTER" => Some((12.75, 2.0, 2.25)),
+        "LSHIFT" => Some((0.0, 3.0, 2.25)),
+        "COMMA" => Some((9.25, 3.0, 1.0)),
+        "PERIOD" => Some((10.25, 3.0, 1.0)),
+        "SLASH" => Some((11.25, 3.0, 1.0)),
+        "RSHIFT" => Some((12.25, 3.0, 2.75)),
+        "LCTRL" => Some((0.0, 4.0, 1.25)),
+        "LWIN" => Some((1.25, 4.0, 1.0)),
+        "LALT" => Some((2.25, 4.0, 1.25)),
+        "SPACE" => Some((3.5, 4.0, 6.25)),
+        "RALT" => Some((9.75, 4.0, 1.25)),
+        "RWIN" => Some((11.0, 4.0, 1.0)),
+        "MENU" => Some((12.0, 4.0, 1.0)),
+        "RCTRL" => Some((13.0, 4.0, 1.25)),
+        "PRINT_SCREEN" => Some((15.25, -1.25, 1.0)),
+        "SCROLL_LOCK" => Some((16.25, -1.25, 1.0)),
+        "PAUSE" => Some((17.25, -1.25, 1.0)),
+        "INSERT" => Some((15.25, 1.0, 1.0)),
+        "HOME" => Some((16.25, 1.0, 1.0)),
+        "PAGE_UP" => Some((17.25, 1.0, 1.0)),
+        "DELETE" => Some((15.25, 2.0, 1.0)),
+        "END" => Some((16.25, 2.0, 1.0)),
+        "PAGE_DOWN" => Some((17.25, 2.0, 1.0)),
+        "UP" => Some((16.25, 3.0, 1.0)),
+        "LEFT" => Some((15.25, 4.0, 1.0)),
+        "DOWN" => Some((16.25, 4.0, 1.0)),
+        "RIGHT" => Some((17.25, 4.0, 1.0)),
+        "NUM_LOCK" => Some((15.5, 0.0, 1.0)),
+        "NUMPAD_DIV" => Some((16.5, 0.0, 1.0)),
+        "NUMPAD_MUL" => Some((17.5, 0.0, 1.0)),
+        "NUMPAD_SUB" => Some((18.5, 0.0, 1.0)),
+        "NUMPAD7" => Some((15.5, 1.0, 1.0)),
+        "NUMPAD8" => Some((16.5, 1.0, 1.0)),
+        "NUMPAD9" => Some((17.5, 1.0, 1.0)),
+        "NUMPAD_ADD" => Some((18.5, 1.0, 2.0)),
+        "NUMPAD4" => Some((15.5, 2.0, 1.0)),
+        "NUMPAD5" => Some((16.5, 2.0, 1.0)),
+        "NUMPAD6" => Some((17.5, 2.0, 1.0)),
+        "NUMPAD1" => Some((15.5, 3.0, 1.0)),
+        "NUMPAD2" => Some((16.5, 3.0, 1.0)),
+        "NUMPAD3" => Some((17.5, 3.0, 1.0)),
+        "NUMPAD_ENTER" => Some((18.5, 3.0, 2.0)),
+        "NUMPAD0" => Some((15.5, 4.0, 2.0)),
+        "NUMPAD_DEC" => Some((17.5, 4.0, 1.0)),
         _ => None,
     }
+}
+
+fn key_hand_and_finger(key: &str) -> Option<(HandZone, u8)> {
+    if key == "SPACE" {
+        return Some((HandZone::EitherThumb, 4));
+    }
+    let key = key.to_ascii_uppercase();
+    let key = key.as_str();
+    let hand = match key {
+        "ESC" | "GRAVE" | "1" | "2" | "3" | "4" | "5" | "TAB" | "Q" | "W" | "E" | "R" | "T"
+        | "CAPS_LOCK" | "A" | "S" | "D" | "F" | "G" | "LSHIFT" | "Z" | "X" | "C" | "V" | "B"
+        | "LCTRL" | "LWIN" | "LALT" | "F1" | "F2" | "F3" | "F4" | "F5" => HandZone::LeftHand,
+        _ => HandZone::RightHand,
+    };
+    let finger = match key {
+        "ESC" | "GRAVE" | "1" | "TAB" | "Q" | "A" | "Z" | "CAPS_LOCK" | "LSHIFT" | "LCTRL"
+        | "LWIN" | "F1" => 0,
+        "2" | "W" | "S" | "X" | "F2" => 1,
+        "3" | "E" | "D" | "C" | "F3" => 2,
+        "4" | "5" | "R" | "T" | "F" | "G" | "V" | "B" | "F4" | "F5" => 3,
+        "LALT" => 4,
+        "RALT" | "RWIN" | "NUMPAD0" => 5,
+        "6" | "7" | "Y" | "U" | "H" | "J" | "N" | "M" | "F6" | "F7" | "F8" | "F9" | "NUMPAD7"
+        | "NUMPAD4" | "NUMPAD1" => 6,
+        "8" | "I" | "K" | "COMMA" | "NUMPAD8" | "NUMPAD5" | "NUMPAD2" => 7,
+        "9" | "O" | "L" | "PERIOD" | "NUMPAD9" | "NUMPAD6" | "NUMPAD3" => 8,
+        "RCTRL" | "RSHIFT" | "0" | "MINUS" | "EQUAL" | "P" | "LBRACKET" | "RBRACKET"
+        | "BACKSLASH" | "SEMICOLON" | "APOSTROPHE" | "SLASH" | "ENTER" | "BACKSPACE" | "F10"
+        | "F11" | "F12" | "PRINT_SCREEN" | "SCROLL_LOCK" | "PAUSE" | "INSERT" | "HOME"
+        | "PAGE_UP" | "DELETE" | "END" | "PAGE_DOWN" | "UP" | "LEFT" | "DOWN" | "RIGHT"
+        | "MENU" | "NUM_LOCK" | "NUMPAD_DIV" | "NUMPAD_MUL" | "NUMPAD_SUB" | "NUMPAD_ADD"
+        | "NUMPAD_ENTER" | "NUMPAD_DEC" => 9,
+        _ => return None,
+    };
+    Some((hand, finger))
 }
 
 pub fn qwerty_distance(prev: &str, next: &str) -> f64 {
     if prev.eq_ignore_ascii_case(next) {
         return 0.0;
     }
-    match (qwerty_coords(prev), qwerty_coords(next)) {
-        (Some((x1, y1)), Some((x2, y2))) => ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt(),
-        _ => 2.5,
+    match (physical_key_spec(prev), physical_key_spec(next)) {
+        (Some(first), Some(second)) => {
+            let x1 = first.x_u + first.width_u * 0.5;
+            let x2 = second.x_u + second.width_u * 0.5;
+            ((x2 - x1).powi(2) + (second.y_u - first.y_u).powi(2)).sqrt() * KEY_PITCH_MM
+        }
+        _ => 2.5 * KEY_PITCH_MM,
     }
 }
 
@@ -671,9 +1063,13 @@ fn qwerty_distance_factor(prev: &str, next: &str) -> f64 {
     if prev.eq_ignore_ascii_case(next) {
         return 0.88;
     }
-    match (qwerty_coords(prev), qwerty_coords(next)) {
-        (Some((x1, y1)), Some((x2, y2))) => {
-            let dist = ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
+    match (physical_key_spec(prev), physical_key_spec(next)) {
+        (Some(first), Some(second)) => {
+            let x1 = first.x_u + first.width_u * 0.5;
+            let x2 = second.x_u + second.width_u * 0.5;
+            let dist_mm =
+                ((x2 - x1).powi(2) + (second.y_u - first.y_u).powi(2)).sqrt() * KEY_PITCH_MM;
+            let dist = dist_mm / KEY_PITCH_MM;
             // Fitts-like logarithmic scaling with physical key distance
             (0.88 + 0.20 * (1.0 + dist).ln()).clamp(0.82, 1.60)
         }
@@ -685,6 +1081,74 @@ fn qwerty_distance_factor(prev: &str, next: &str) -> f64 {
 mod tests {
     use super::*;
     use crate::integrity::{IntegrityCritic, IntegrityTelemetry};
+
+    #[test]
+    fn ansi_104_physical_table_is_complete_and_uses_19_point_05_mm_pitch() {
+        let unique: std::collections::BTreeSet<_> = ANSI_104_KEY_NAMES.into_iter().collect();
+        assert_eq!(unique.len(), 104);
+        for key in ANSI_104_KEY_NAMES {
+            let spec = physical_key_spec(key)
+                .unwrap_or_else(|| panic!("missing physical key spec: {key}"));
+            assert!(spec.x_u.is_finite() && spec.y_u.is_finite() && spec.width_u > 0.0);
+            assert!((0..=9).contains(&spec.finger_id));
+        }
+        assert_eq!(
+            physical_key_spec("SPACE").unwrap().hand,
+            HandZone::EitherThumb
+        );
+        assert_eq!(physical_key_spec("Q").unwrap().hand, HandZone::LeftHand);
+        assert_eq!(
+            physical_key_spec("NUMPAD5").unwrap().hand,
+            HandZone::RightHand
+        );
+        assert!((qwerty_distance("q", "w") - KEY_PITCH_MM).abs() < 1e-9);
+    }
+
+    #[test]
+    fn same_finger_disables_rollover_and_hand_transfer_is_asymmetric() {
+        let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 90210);
+        engine.sample_key_timing("Q", None);
+        let (_, _, rollover) = engine.sample_key_timing("A", None);
+        assert_eq!(rollover, 0);
+
+        let mut left_hand = HumanMotorEngine::new(HabitCalibration::default(), 7);
+        left_hand.sample_key_timing("A", None);
+        assert_eq!(left_hand.hand_transfer_to_mouse_ms(), 0);
+
+        let mut right_hand = HumanMotorEngine::new(HabitCalibration::default(), 7);
+        right_hand.sample_key_timing("Y", None);
+        assert!((100..=650).contains(&right_hand.hand_transfer_to_mouse_ms()));
+    }
+
+    #[test]
+    fn fitts_mouse_plan_overshoots_then_corrects_and_preserves_exact_endpoint() {
+        let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 19);
+        let plan = engine.plan_mouse_movement(420, 120, 24.0, 144.0).unwrap();
+        assert!(plan.len() >= 20);
+        let mut x = 0;
+        let mut max_x = 0;
+        for step in &plan {
+            x += step.dx;
+            max_x = max_x.max(x);
+        }
+        let total_y: i32 = plan.iter().map(|step| step.dy).sum();
+        assert!(max_x > 420);
+        assert_eq!((x, total_y), (420, 120));
+        assert!(matches!(
+            engine.plan_mouse_movement(10, 10, 0.0, 96.0),
+            Err(MotorError::InvalidTargetWidth)
+        ));
+    }
+
+    #[test]
+    fn mouse_click_dwell_uses_bounded_lognormal_samples() {
+        let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 123);
+        let samples: Vec<_> = (0..64)
+            .map(|_| engine.sample_mouse_click_dwell_ms())
+            .collect();
+        assert!(samples.iter().all(|sample| (28..=180).contains(sample)));
+        assert!(samples.iter().any(|sample| *sample != samples[0]));
+    }
 
     #[test]
     fn calibration_fits_user_samples_and_digraphs() {
