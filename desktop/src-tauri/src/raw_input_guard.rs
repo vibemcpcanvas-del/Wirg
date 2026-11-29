@@ -199,7 +199,7 @@ mod win32 {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct RawInputHeader {
+    pub(super) struct RawInputHeader {
         device_type: u32,
         size: u32,
         device: Handle,
@@ -208,7 +208,7 @@ mod win32 {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct RawKeyboard {
+    pub(super) struct RawKeyboard {
         make_code: u16,
         flags: u16,
         reserved: u16,
@@ -219,9 +219,10 @@ mod win32 {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct RawMouse {
+    pub(super) struct RawMouse {
         flags: u16,
-        button_flags: u16,
+        _padding: u16,
+        pub(super) button_flags: u16,
         button_data: u16,
         raw_buttons: u32,
         last_x: i32,
@@ -688,5 +689,14 @@ mod tests {
     fn empty_or_zero_handle_sets_fail_closed() {
         assert!(RawInputGuard::new([]).is_err());
         assert!(RawInputGuard::new([0]).is_err());
+    }
+
+    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    #[test]
+    fn win32_raw_input_abi_layout_matches_windows_x64() {
+        assert_eq!(std::mem::size_of::<win32::RawMouse>(), 24);
+        assert_eq!(std::mem::offset_of!(win32::RawMouse, button_flags), 4);
+        assert_eq!(std::mem::size_of::<win32::RawKeyboard>(), 16);
+        assert_eq!(std::mem::size_of::<win32::RawInputHeader>(), 24);
     }
 }

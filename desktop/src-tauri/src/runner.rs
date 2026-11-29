@@ -639,24 +639,7 @@ impl RunnerRuntime {
             let Some(runtime) = runtime.upgrade() else {
                 return;
             };
-            let crate::raw_input_guard::Attribution::HumanInput(virtual_key) =
-                event_guard.classify(event)
-            else {
-                return;
-            };
-            if runtime.authority.state() != AuthorityState::Armed {
-                return;
-            }
-            runtime.process_human_input(virtual_key, now_seconds());
-            let controller = runtime
-                .hid_controller
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .cloned();
-            if let Some(controller) = controller {
-                let _ = controller.emergency_release_all();
-            }
+            runtime.handle_raw_input_event(event, &event_guard, now_seconds());
         })
         .map_err(|error| error.to_string())?;
         crate::win32_io::win32_native::set_raw_input_attribution_active(true);
@@ -710,6 +693,31 @@ impl RunnerRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+    }
+
+    pub(crate) fn handle_raw_input_event(
+        &self,
+        event: crate::raw_input_guard::RawInputEvent,
+        guard: &crate::raw_input_guard::RawInputGuard,
+        now_s: f64,
+    ) {
+        let crate::raw_input_guard::Attribution::HumanInput(virtual_key) = guard.classify(event)
+        else {
+            return;
+        };
+        let was_armed = self.authority.state() == AuthorityState::Armed;
+        self.process_human_input(virtual_key, now_s);
+        if was_armed {
+            let controller = self
+                .hid_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned();
+            if let Some(controller) = controller {
+                let _ = controller.emergency_release_all();
+            }
+        }
     }
 
     pub fn install_global_hotkeys(self: &Arc<Self>) {
@@ -1710,5 +1718,61 @@ mod tests {
             assert_eq!(slot.slot_key, "2");
             assert_eq!(slot.expires_at, Duration::from_secs(136));
         }
+    }
+
+    #[test]
+    fn raw_input_human_events_extend_debounce_and_only_release_on_armed_transition() {
+        use crate::hid_bridge::{decode_frame, HidOpcode, MockSerialTransport, SerialHidControllerAdapter, SerialTransport};
+        use crate::raw_input_guard::{RawInputEvent, RawInputEventKind, RawInputGuard};
+
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 55));
+        let transport = Arc::new(MockSerialTransport::new());
+        let erased: Arc<dyn SerialTransport> = transport.clone();
+        let adapter = Arc::new(SerialHidControllerAdapter::from_shared(
+            erased,
+            rt.authority.clone(),
+            rt.breaker.clone(),
+        ));
+        *rt.hid_controller.lock().unwrap() = Some(adapter);
+
+        let guard = RawInputGuard::new([10]).unwrap();
+        let human_evt = RawInputEvent {
+            device_handle: 99,
+            kind: RawInputEventKind::KeyDown {
+                virtual_key: 0x41,
+                scan_code: 0x1E,
+                flags: 0,
+            },
+        };
+
+        rt.authority.arm().unwrap();
+        // 1. First human input during Armed -> transitions to HumanTakeoverDebounce + sends 1 emergency_release_all.
+        rt.handle_raw_input_event(human_evt, &guard, 100.0);
+        assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
+        let release_count_1 = transport
+            .requests()
+            .iter()
+            .filter(|f| decode_frame(f).unwrap().0 == HidOpcode::EmergencyReleaseAll as u8)
+            .count();
+        assert_eq!(release_count_1, 1);
+
+        // 2. Continuous human input at t=102.0 extends deadline to 106.0 without duplicate emergency_release_all.
+        rt.handle_raw_input_event(human_evt, &guard, 102.0);
+        rt.authority.advance(104.5);
+        assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
+        let release_count_2 = transport
+            .requests()
+            .iter()
+            .filter(|f| decode_frame(f).unwrap().0 == HidOpcode::EmergencyReleaseAll as u8)
+            .count();
+        assert_eq!(release_count_2, 1);
+
+        // 3. Advance into HandoffCooldown at t=106.1, then another human input at t=106.2 resets to 4s debounce.
+        rt.authority.advance(106.1);
+        assert_eq!(rt.authority.state(), AuthorityState::HandoffCooldown);
+        rt.handle_raw_input_event(human_evt, &guard, 106.2);
+        assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
+        rt.authority.advance(109.0);
+        assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
     }
 }

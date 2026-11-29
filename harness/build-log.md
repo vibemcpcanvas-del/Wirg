@@ -359,6 +359,12 @@ Source of truth for observed implementation progress and verification evidence. 
   - `python3 scripts/verify_workspace.py --strict`: exit `0` (`PASS (errors=0, warnings=0)`)
   - `git diff --check`: exit `0` (LF→CRLF 안내만 출력)
 
+### 2026-11-29 — v2.4.1 핫픽스 (Win32 Raw Input ABI & USB HID 정밀도)
+- **[C-1] `RawMouse` Win32 FFI 패딩 수정 (`raw_input_guard.rs`)**: `flags: u16` 뒤에 `_padding: u16`을 추가해 `button_flags` 오프셋(4바이트)을 Win32 `RAWMOUSE` union 정렬에 맞추고, `win32_raw_input_abi_layout_matches_windows_x64` (`size_of::<RawMouse>() == 24`, `offset_of!(RawMouse, button_flags) == 4`, `size_of::<RawKeyboard>() == 16`, `size_of::<RawInputHeader>() == 24`) 테스트를 추가.
+- **[C-2] USB HID Raw Input 콜백 4초 디바운스 연속 연장 (`runner.rs`)**: `handle_raw_input_event()`를 분리해 `Armed` 전용 조기 반환 가드를 제거하고, `HumanTakeoverDebounce`/`HandoffCooldown` 중 연속 입력 시에도 `process_human_input()`으로 데드라인을 연장하며 `emergency_release_all()`은 `Armed` 전환 시에만 1회 송출하도록 수정 (`raw_input_human_events_extend_debounce_and_only_release_on_armed_transition` 테스트 추가).
+- **[M-1] / [M-2] `hid_bridge.rs` 조합키 마스크·`precise_sleep`·마우스 클릭·동적 워치독**: `dispatch_chord()`에서 `main_key` `KEY_DOWN`/`KEY_UP`에 `modifier_mask`를 유지하고, `dispatch_chord()`/`dispatch_mouse_plan()`/`ActionKind::Wait`의 `std::thread::sleep`을 `precise_sleep()`으로 교체하며, `mouse_relative(dx, dy, buttons, wheel)` 및 `ActionKind::Click`을 구현. `KEY_DOWN` 워치독 `max_hold_ms`를 `((dwell_ms + 250).clamp(300, 5000))`으로 동적 계산 (`chord_maintains_modifier_mask_and_dynamic_watchdog_hold_ms`, `click_sends_button_down_and_release_hid_reports` 테스트 추가).
+- **검증 결과:** `cargo test` exit `0` (`78 lib + 5 E2E = 83 passed`), `cargo check --no-default-features` exit `0`, `python -m unittest tests/test_phase12_tauri_v2_contract.py -v` exit `0` (`7 passed`), `python3 scripts/verify_workspace.py --strict` exit `0` (`PASS (errors=0, warnings=0)`), `git diff --check` exit `0`. (커밋·푸시 미실행)
+
 ### 2026-11-29 — Non-Windows native-io error conversion fix
 
 - Fixed `desktop/src-tauri/src/runner.rs` so the non-Windows `native-io` controller construction converts its error explicitly to `IoError::InjectionFailed`, resolving the `error[E0277]` branch mismatch.

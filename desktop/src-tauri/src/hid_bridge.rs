@@ -5,7 +5,7 @@ use crate::hid_usage::{chord_usage, HidKeyUsage};
 use crate::integrity::CircuitBreaker;
 use crate::motor::{HabitCalibration, HumanMotorEngine};
 use crate::rules::normalize_key_name;
-use crate::win32_io::{ActionKind, ControllerAdapter, IoError, KinematicAction};
+use crate::win32_io::{precise_sleep, ActionKind, ControllerAdapter, IoError, KinematicAction, MouseButton};
 use std::collections::VecDeque;
 #[cfg(feature = "hardware-hid")]
 use std::io::{Read, Write};
@@ -257,10 +257,12 @@ impl SerialHidControllerAdapter {
         self.transact(HidOpcode::KeyUp, &payload).map(|_| ())
     }
 
-    pub fn mouse_relative(&self, dx: i16, dy: i16) -> Result<(), IoError> {
-        let mut payload = Vec::with_capacity(4);
+    pub fn mouse_relative(&self, dx: i16, dy: i16, buttons: u8, wheel: i8) -> Result<(), IoError> {
+        let mut payload = Vec::with_capacity(6);
         payload.extend_from_slice(&dx.to_le_bytes());
         payload.extend_from_slice(&dy.to_le_bytes());
+        payload.push(buttons);
+        payload.push(wheel as u8);
         self.transact(HidOpcode::MouseRelative, &payload)
             .map(|_| ())
     }
@@ -314,27 +316,32 @@ impl SerialHidControllerAdapter {
         let canonical = normalize_key_name(raw)?;
         let usage = chord_usage(&canonical)
             .map_err(|error| IoError::HardwareLinkLost(error.to_string()))?;
+        let hold_ms = ((dwell.as_millis() as u64).saturating_add(250)).clamp(300, 5000) as u16;
         let modifiers_only = HidKeyUsage {
             usage_page: usage.main_key.usage_page,
             usage_id: 0,
             modifier_mask: usage.modifier_mask,
         };
+        let main_with_modifiers = HidKeyUsage {
+            modifier_mask: usage.modifier_mask,
+            ..usage.main_key
+        };
         if !usage.modifier_mask.eq(&0) {
-            self.key_down(modifiers_only, self.max_hold_ms)?;
+            self.key_down(modifiers_only, hold_ms)?;
             if let Err(error) = step.assert_current() {
                 let _ = self.emergency_release_all();
                 return Err(error.into());
             }
-            std::thread::sleep(Duration::from_millis(stagger_ms(12, 35)));
+            precise_sleep(Duration::from_millis(stagger_ms(12, 35)));
         }
-        if let Err(error) = self.key_down(usage.main_key, self.max_hold_ms) {
+        if let Err(error) = self.key_down(main_with_modifiers, hold_ms) {
             let _ = self.emergency_release_all();
             return Err(error);
         }
-        std::thread::sleep(dwell);
-        let release_main = self.key_up(usage.main_key);
+        precise_sleep(dwell);
+        let release_main = self.key_up(main_with_modifiers);
         if !usage.modifier_mask.eq(&0) {
-            std::thread::sleep(Duration::from_millis(stagger_ms(10, 28)));
+            precise_sleep(Duration::from_millis(stagger_ms(10, 28)));
             let release_modifiers = self.key_up(modifiers_only);
             if release_main.is_err() || release_modifiers.is_err() {
                 let _ = self.emergency_release_all();
@@ -365,7 +372,7 @@ impl SerialHidControllerAdapter {
         for movement in plan {
             step.assert_current()?;
             self.send_mouse_delta(movement.dx, movement.dy, step)?;
-            std::thread::sleep(Duration::from_millis(movement.dt_ms as u64));
+            precise_sleep(Duration::from_millis(movement.dt_ms as u64));
         }
         step.assert_current()?;
         Ok(())
@@ -376,7 +383,7 @@ impl SerialHidControllerAdapter {
             step.assert_current()?;
             let chunk_x = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             let chunk_y = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            self.mouse_relative(chunk_x, chunk_y)?;
+            self.mouse_relative(chunk_x, chunk_y, 0, 0)?;
             dx -= chunk_x as i32;
             dy -= chunk_y as i32;
         }
@@ -390,7 +397,7 @@ impl ControllerAdapter for SerialHidControllerAdapter {
         step.assert_current()?;
         match action.kind {
             ActionKind::Wait => {
-                std::thread::sleep(Duration::from_secs_f64(action.dwell_duration));
+                precise_sleep(Duration::from_secs_f64(action.dwell_duration));
                 step.assert_current()?;
             }
             ActionKind::Pointer => {
@@ -413,7 +420,41 @@ impl ControllerAdapter for SerialHidControllerAdapter {
                 let raw = action.key.as_deref().ok_or(IoError::MissingKey)?;
                 self.dispatch_chord(raw, Duration::from_secs_f64(action.dwell_duration), step)?;
             }
-            ActionKind::Click => return Err(IoError::UnsupportedPlatform),
+            ActionKind::Click => {
+                match &action.pointer_target {
+                    Some(crate::win32_io::PointerTarget::Relative {
+                        dx,
+                        dy,
+                        target_width_px,
+                    }) => self.dispatch_mouse_plan(*dx, *dy, *target_width_px, step)?,
+                    Some(_) => return Err(IoError::InvalidPointerTarget),
+                    None => {
+                        let transfer_ms = self
+                            .motor
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .hand_transfer_to_mouse_ms();
+                        if transfer_ms > 0 {
+                            precise_sleep(Duration::from_millis(transfer_ms as u64));
+                        }
+                    }
+                }
+                let click_dwell_ms = self
+                    .motor
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .sample_mouse_click_dwell_ms();
+                let btn_mask = match action.mouse_button.unwrap_or_default() {
+                    MouseButton::Left => 0x01,
+                    MouseButton::Right => 0x02,
+                    MouseButton::Middle => 0x04,
+                };
+                self.mouse_relative(0, 0, btn_mask, 0)?;
+                precise_sleep(Duration::from_millis(click_dwell_ms as u64));
+                let release_res = self.mouse_relative(0, 0, 0, 0);
+                step.assert_current()?;
+                release_res?;
+            }
         }
         Ok(())
     }
@@ -722,5 +763,86 @@ mod tests {
             .map(|payload| i16::from_le_bytes([payload[2], payload[3]]) as i32)
             .sum();
         assert_eq!((total_x, total_y), (8, 3));
+    }
+
+    #[test]
+    fn chord_maintains_modifier_mask_and_dynamic_watchdog_hold_ms() {
+        let authority = ControlAuthority::new();
+        authority.arm().unwrap();
+        let step = authority.begin_authorized_step().unwrap().unwrap();
+        let transport = Arc::new(MockSerialTransport::new());
+        let erased_transport: Arc<dyn SerialTransport> = transport.clone();
+        let adapter = SerialHidControllerAdapter::from_shared(
+            erased_transport,
+            authority,
+            CircuitBreaker::new(),
+        );
+        let action = KinematicAction {
+            action_id: "CHORD_HOLD".into(),
+            kind: ActionKind::Key,
+            key: Some("CTRL+S".into()),
+            dwell_duration: 1.5,
+            inter_action_delay: 0.0,
+            pointer_delta: (0, 0),
+            pointer_target: None,
+            mouse_button: None,
+        };
+        adapter.dispatch(&action, &step).unwrap();
+
+        let key_downs: Vec<_> = transport
+            .requests()
+            .iter()
+            .filter_map(|frame| {
+                let (opcode, payload) = decode_frame(frame).unwrap();
+                (opcode == HidOpcode::KeyDown as u8).then_some(payload)
+            })
+            .collect();
+        assert_eq!(key_downs.len(), 2);
+        // Both modifier-only and main-key KEY_DOWN carry dynamic hold_ms = 1500 + 250 = 1750ms
+        assert_eq!(u16::from_le_bytes([key_downs[0][3], key_downs[0][4]]), 1750);
+        assert_eq!(u16::from_le_bytes([key_downs[1][3], key_downs[1][4]]), 1750);
+        // Main key ('s' -> usage 0x16) preserves modifier_mask == 0x01 (LCTRL)
+        assert_eq!(key_downs[1][0], 0x16);
+        assert_eq!(key_downs[1][2], 0x01);
+    }
+
+    #[test]
+    fn click_sends_button_down_and_release_hid_reports() {
+        let authority = ControlAuthority::new();
+        authority.arm().unwrap();
+        let step = authority.begin_authorized_step().unwrap().unwrap();
+        let transport = Arc::new(MockSerialTransport::new());
+        let erased_transport: Arc<dyn SerialTransport> = transport.clone();
+        let adapter = SerialHidControllerAdapter::from_shared(
+            erased_transport,
+            authority,
+            CircuitBreaker::new(),
+        );
+        let action = KinematicAction {
+            action_id: "CLICK".into(),
+            kind: ActionKind::Click,
+            key: None,
+            dwell_duration: 0.0,
+            inter_action_delay: 0.0,
+            pointer_delta: (0, 0),
+            pointer_target: Some(crate::win32_io::PointerTarget::Relative {
+                dx: 0,
+                dy: 0,
+                target_width_px: 12.0,
+            }),
+            mouse_button: Some(MouseButton::Left),
+        };
+        adapter.dispatch(&action, &step).unwrap();
+        let mouse_reports: Vec<_> = transport
+            .requests()
+            .iter()
+            .filter_map(|frame| {
+                let (opcode, payload) = decode_frame(frame).unwrap();
+                (opcode == HidOpcode::MouseRelative as u8).then_some(payload)
+            })
+            .collect();
+        assert_eq!(mouse_reports.len(), 2);
+        assert_eq!(mouse_reports[0][4], 0x01); // Left down
+        assert_eq!(mouse_reports[1][4], 0x00); // Release
     }
 }
