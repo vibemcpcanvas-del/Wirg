@@ -672,6 +672,7 @@ impl RunnerRuntime {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
     pub fn detach_hid_controller(&self) {
         self.pause();
         crate::win32_io::win32_native::set_raw_input_attribution_active(false);
