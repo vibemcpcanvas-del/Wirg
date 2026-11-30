@@ -1,7 +1,9 @@
 //! Mockable OS sensor/controller traits, high-precision timing helper, and gated Win32 boundary.
 
 use crate::authority::{ArmedStep, AuthorityError};
-use crate::rules::{chord_key_names, key_to_vk, normalize_key_name, RuleError};
+#[cfg(target_os = "windows")]
+use crate::rules::chord_key_names;
+use crate::rules::{key_to_vk, normalize_key_name, RuleError};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -487,6 +489,7 @@ pub fn fallback_scan_code(canonical: &str) -> u16 {
 
 /// Enumerates visible OS desktop windows alongside the safe built-in virtual sandbox targets.
 pub fn enumerate_target_windows() -> Vec<WindowTarget> {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut targets = vec![WindowTarget {
         title: "Sandbox (Virtual)".to_string(),
         is_virtual: true,

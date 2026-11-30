@@ -5,18 +5,19 @@
 use crate::authority::{AuthorityState, ControlAuthority};
 use crate::integrity::{BenchmarkReport, CircuitBreaker, IntegrityCritic, IntegrityTelemetry};
 use crate::motor::{qwerty_distance, HumanMotorEngine};
+#[cfg(target_os = "windows")]
+use crate::rules::key_to_vk;
 use crate::rules::{
-    compare_operator, key_to_vk, normalize_key_name, vk_to_key_name, BehaviorEffect, BehaviorGuard,
+    compare_operator, normalize_key_name, vk_to_key_name, BehaviorEffect, BehaviorGuard,
     BehaviorRule, InputRule, KeymapConfig, PoolFullPolicy, PoolRetriggerPolicy, RuleTrigger,
     STATE_DIM,
 };
 use crate::telemetry_adapter::HubTelemetryFrame;
 use crate::vision_adapter::{GateDecision, SafetyGateAdapter};
-#[cfg(not(target_os = "windows"))]
-use crate::win32_io::SensorAdapter;
+#[cfg(target_os = "windows")]
+use crate::win32_io::AuthorizedWindowController;
 use crate::win32_io::{
-    ActionKind, AuthorizedWindowController, ControllerAdapter, IoError, KinematicAction,
-    VirtualSandboxAdapter,
+    ActionKind, ControllerAdapter, IoError, KinematicAction, VirtualSandboxAdapter,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -686,6 +687,7 @@ impl RunnerRuntime {
                 detail: "Not connected".into(),
             };
         };
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut status = adapter.status();
         #[cfg(target_os = "windows")]
         {
@@ -793,6 +795,7 @@ impl RunnerRuntime {
             .take();
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn handle_raw_input_event(
         &self,
         event: crate::raw_input_guard::RawInputEvent,
@@ -937,6 +940,7 @@ impl RunnerRuntime {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn process_human_input(&self, maybe_vk: Option<u32>, now: f64) {
         if let Some(vk) = maybe_vk {
             if let Some(kname) = vk_to_key_name(vk as u16) {

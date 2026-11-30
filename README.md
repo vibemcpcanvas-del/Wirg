@@ -92,7 +92,8 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
-| 2026-11-30 | `dbf4759` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
+| 2026-11-30 | `62a4fae` | `fix(K-07)` | eliminate all 7 Linux cross-platform Rust compiler warnings |
+| 2026-11-30 | `1765cab` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
 | 2026-11-30 | `95e4c60` | `chore(vm)` | add SESSION_HANDOFF.md and reproducible Linux VM bootstrap script |
 | 2026-11-30 | `cb0ed9f` | `feat(v3.4.0)` | complete Phase 13-25 motor v3, Hub v3.3, and Red-Team v3.4 hardening |
 | 2026-11-29 | `337b21f` | `fix(v2.4.1)` | fix RawMouse FFI padding, Raw Input debounce reset, HID chord mask/click/watchdog |
