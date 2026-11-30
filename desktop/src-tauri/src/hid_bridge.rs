@@ -156,6 +156,7 @@ pub struct SerialHidControllerAdapter {
     breaker: CircuitBreaker,
     connected: AtomicBool,
     status_detail: Mutex<String>,
+    #[allow(dead_code)]
     max_hold_ms: u16,
     motor: Arc<Mutex<HumanMotorEngine>>,
 }
@@ -302,13 +303,15 @@ impl SerialHidControllerAdapter {
     }
 
     fn fail_link(&self, reason: &str) -> IoError {
-        self.connected.store(false, Ordering::Release);
+        let was_connected = self.connected.swap(false, Ordering::AcqRel);
         let detail = format!("USB HID link lost: {reason}");
         *self.status_detail.lock().unwrap_or_else(|e| e.into_inner()) = detail.clone();
         self.authority.fail_closed();
         self.breaker.trip(detail.clone());
-        let emergency = encode_frame(HidOpcode::EmergencyReleaseAll as u8, &[]);
-        let _ = self.transport.exchange(&emergency, MAX_LINK_LATENCY);
+        if was_connected {
+            let emergency = encode_frame(HidOpcode::EmergencyReleaseAll as u8, &[]);
+            let _ = self.transport.exchange(&emergency, Duration::from_millis(10));
+        }
         IoError::HardwareLinkLost(detail)
     }
 
@@ -322,6 +325,14 @@ impl SerialHidControllerAdapter {
             usage_id: 0,
             modifier_mask: usage.modifier_mask,
         };
+        if usage.main_key.usage_id == 0 && usage.modifier_mask != 0 {
+            self.key_down(modifiers_only, hold_ms)?;
+            precise_sleep(dwell);
+            let release_mod = self.key_up(modifiers_only);
+            step.assert_current()?;
+            release_mod?;
+            return Ok(());
+        }
         let main_with_modifiers = HidKeyUsage {
             modifier_mask: usage.modifier_mask,
             ..usage.main_key
@@ -371,8 +382,12 @@ impl SerialHidControllerAdapter {
             .map_err(|_error| IoError::InvalidPointerTarget)?;
         for movement in plan {
             step.assert_current()?;
+            let t0 = std::time::Instant::now();
             self.send_mouse_delta(movement.dx, movement.dy, step)?;
-            precise_sleep(Duration::from_millis(movement.dt_ms as u64));
+            let budget = Duration::from_millis(movement.dt_ms as u64);
+            if let Some(remaining) = budget.checked_sub(t0.elapsed()) {
+                precise_sleep(remaining);
+            }
         }
         step.assert_current()?;
         Ok(())
@@ -538,6 +553,7 @@ impl SerialTransport for MockSerialTransport {
 #[cfg(feature = "hardware-hid")]
 pub struct SerialPortTransport {
     port: Mutex<Box<dyn serialport::SerialPort>>,
+    alive: AtomicBool,
 }
 
 #[cfg(feature = "hardware-hid")]
@@ -549,6 +565,7 @@ impl SerialPortTransport {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             port: Mutex::new(port),
+            alive: AtomicBool::new(true),
         })
     }
 }
@@ -558,9 +575,15 @@ impl SerialTransport for SerialPortTransport {
     fn exchange(&self, frame: &[u8], timeout: Duration) -> Result<Vec<u8>, TransportError> {
         let started = Instant::now();
         let mut port = self.port.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(TransportError::Disconnected("serial link previously lost".into()));
+        }
         port.write_all(frame)
             .and_then(|_| port.flush())
-            .map_err(|error| TransportError::Disconnected(error.to_string()))?;
+            .map_err(|error| {
+                self.alive.store(false, Ordering::Release);
+                TransportError::Disconnected(error.to_string())
+            })?;
         let mut response = Vec::with_capacity(32);
         let mut byte = [0u8; 1];
         loop {
@@ -588,13 +611,16 @@ impl SerialTransport for SerialPortTransport {
                 {
                     return Err(TransportError::Timeout);
                 }
-                Err(error) => return Err(TransportError::Disconnected(error.to_string())),
+                Err(error) => {
+                    self.alive.store(false, Ordering::Release);
+                    return Err(TransportError::Disconnected(error.to_string()));
+                }
             }
         }
     }
 
     fn is_connected(&self) -> bool {
-        true
+        self.alive.load(Ordering::Acquire)
     }
 }
 

@@ -205,3 +205,180 @@ fn authorized_window_controller_enforces_explicit_confirmation_gate() {
     };
     assert!(gate.dispatch(&action, &step).is_ok());
 }
+
+
+#[test]
+fn v3_failsafe_neural_mtpp_cold_to_warm_and_circuit_breaker_e2e() {
+    use adaptive_runner_desktop_lib::habit_profiler::sha256_hex_public;
+    use adaptive_runner_desktop_lib::motor_onnx::{GruMixLogNormWeights, NeuralPolicyManifest};
+    use adaptive_runner_desktop_lib::motor_v3::BackendKind;
+
+    let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 2026);
+    let weights = GruMixLogNormWeights::initialized_prior(77);
+    let bytes = weights.to_bytes();
+    let mut manifest = NeuralPolicyManifest::default();
+    manifest.artifact_sha256 = sha256_hex_public(&bytes);
+
+    // Tampered artifact must be rejected fail-closed.
+    let mut bad_bytes = bytes.clone();
+    bad_bytes[16] ^= 0xFF;
+    assert!(engine.load_neural_artifact(&bad_bytes, manifest.clone()).is_err());
+
+    // Valid SHA-256 artifact loads cleanly.
+    engine.load_neural_artifact(&bytes, manifest).unwrap();
+    let choices = vec!["a".to_string(), "s".to_string(), "d".to_string()];
+
+    // Cold-start (n = 10 < 50) routes to PureRustEmpiricalBayes.
+    engine.set_human_sample_count(10);
+    let p_cold = engine.propose_joint_key(&choices).unwrap();
+    assert_eq!(p_cold.backend, BackendKind::PureRustEmpiricalBayes);
+
+    // Warm-start (n = 100 >= 50) activates neural MTPP backend.
+    engine.set_human_sample_count(100);
+    let p_warm = engine.propose_joint_key(&choices).unwrap();
+    assert_eq!(p_warm.backend, BackendKind::OnnxTract);
+
+    // 3 consecutive slow steps (> 450 us) trip circuit breaker and fall back seamlessly.
+    engine.record_neural_latency_sample_us(520);
+    engine.record_neural_latency_sample_us(530);
+    engine.record_neural_latency_sample_us(540);
+    let p_fb = engine.propose_joint_key(&choices).unwrap();
+    assert_eq!(p_fb.backend, BackendKind::PureRustEmpiricalBayes);
+    assert!(engine.policy_stats().circuit_open);
+}
+
+#[test]
+fn v3_arprof_v2_migration_sha256_tamper_and_atomic_promote_e2e() {
+    use adaptive_runner_desktop_lib::habit_profiler::{ArProfV2, CombinedHabitProfile};
+
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("habit-profile.arprof2.json");
+
+    let mut v1 = CombinedHabitProfile::default();
+    v1.keyboard.sample_count = 40;
+    v1.keyboard.mean_dwell_ms = 64.0;
+    v1.keyboard.mean_flight_ms = 145.0;
+
+    let v2 = ArProfV2::migrate_from_v1(&v1);
+    assert!(v2.migrated_from_v1);
+    assert!(v2.verify_integrity());
+
+    // First atomic promotion succeeds.
+    ArProfV2::atomic_promote(&target, &v2).unwrap();
+    assert!(target.is_file());
+
+    // Second promotion archives `.prev` rollback backup.
+    let v2_next = ArProfV2::default();
+    ArProfV2::atomic_promote(&target, &v2_next).unwrap();
+    assert!(target.with_extension("arprof2.prev").is_file());
+
+    // Tampered profile must be blocked fail-closed.
+    let mut tampered = v2_next.clone();
+    tampered.pointer_closed_loop_params.arm_damping_d = 99.0;
+    assert!(!tampered.verify_integrity());
+    assert!(ArProfV2::atomic_promote(&target, &tampered).is_err());
+}
+
+#[test]
+fn v3_async_true_rollover_ledger_and_authority_preemption_e2e() {
+    use adaptive_runner_desktop_lib::motor_v3::{
+        EventTimelineScheduler, PressedKeyLedger, ScheduledAction,
+    };
+
+    let auth = ControlAuthority::new();
+    let ledger = PressedKeyLedger::new();
+    auth.arm().unwrap();
+    let epoch = auth.generation();
+
+    let mut sched = EventTimelineScheduler::new();
+    // Cross-hand true rollover: K1 down=0ms..115ms, K2 down=80ms..190ms (UD = -35ms)
+    sched.schedule_keystroke("a".into(), 0x04, 0, 0, 115_000_000, epoch);
+    sched.schedule_keystroke("j".into(), 0x0D, 6, 80_000_000, 110_000_000, epoch);
+
+    let e1 = sched.pop_authorized(&auth, &ledger).unwrap();
+    let e2 = sched.pop_authorized(&auth, &ledger).unwrap();
+    assert!(matches!(e1.action, ScheduledAction::KeyDown { hid: 0x04, .. }));
+    assert!(matches!(e2.action, ScheduledAction::KeyDown { hid: 0x0D, .. }));
+    ledger.mark_key_down(0x04);
+    ledger.mark_key_down(0x0D);
+    assert_eq!(ledger.active_key_count(), 2);
+
+    // Physical human input preempts immediately and atomic_drain_all leaves 0 stuck keys.
+    assert!(auth.human_input(50.0));
+    ledger.trigger_abort();
+    assert!(sched.pop_authorized(&auth, &ledger).is_none());
+    let (released, _) = ledger.atomic_drain_all();
+    assert_eq!(released.len(), 2);
+    assert_eq!(ledger.active_key_count(), 0);
+}
+
+
+#[test]
+fn v33_provenance_barrier_blocks_synthetic_contamination_and_enforces_cooldown_e2e() {
+    use adaptive_runner_desktop_lib::habit_profiler::HabitProfilerService;
+    use adaptive_runner_desktop_lib::provenance::{CollectorGateState, EventProvenance};
+
+    let dir = TempDir::new().unwrap();
+    let profiler = HabitProfilerService::initialize(dir.path());
+    profiler.set_enabled(true);
+
+    // Simulate real Windows clock domains: Unix epoch ms (~1.79e12) for Runner arm/disarm
+    // vs small Win32 GetTickCount uptime ms (~12_000) for kb.time.
+    let epoch_base: u64 = 1_796_000_000_000;
+    profiler.notify_runner_armed(epoch_base);
+    let _ = profiler.admit_and_record_key_event_at(EventProvenance::SyntheticSoftware, "d", true, 12_020, epoch_base + 20);
+    let _ = profiler.admit_and_record_key_event_at(EventProvenance::SyntheticSoftware, "d", false, 12_090, epoch_base + 90);
+    let _ = profiler.admit_and_record_key_event_at(EventProvenance::SyntheticHidAdapter, "a", true, 12_150, epoch_base + 150);
+    let _ = profiler.admit_and_record_key_event_at(EventProvenance::SyntheticHidAdapter, "a", false, 12_210, epoch_base + 210);
+    assert_eq!(profiler.collector_status_response().keyboard_samples, 0);
+    assert_eq!(profiler.collector_status_response().gate_state, CollectorGateState::Armed);
+
+    // Disarm runner -> still blocked during < 500ms cooldown window.
+    profiler.notify_runner_disarmed(epoch_base + 300);
+    let _ = profiler.admit_and_record_key_event_at(
+        EventProvenance::HumanPhysical { device_handle: 77 },
+        "w",
+        true,
+        12_500,
+        epoch_base + 500,
+    );
+    assert_eq!(profiler.collector_status_response().keyboard_samples, 0);
+
+    // After >= 500ms cooldown -> verified physical human keystroke admitted cleanly even though kb.time << epoch_base!
+    let _ = profiler.admit_and_record_key_event_at(
+        EventProvenance::HumanPhysical { device_handle: 77 },
+        "w",
+        true,
+        12_900,
+        epoch_base + 900,
+    );
+    let _ = profiler.admit_and_record_key_event_at(
+        EventProvenance::HumanPhysical { device_handle: 77 },
+        "w",
+        false,
+        12_975,
+        epoch_base + 975,
+    );
+    let st = profiler.collector_status_response();
+    assert_eq!(st.gate_state, CollectorGateState::HumanCollectable);
+    assert_eq!(st.keyboard_samples, 1);
+    assert!(st.provenance_stats.rejected_synthetic_software >= 2);
+    assert!(st.provenance_stats.rejected_synthetic_hid >= 2);
+}
+
+#[test]
+fn v33_secure_atomic_io_and_rt_affinity_e2e() {
+    use adaptive_runner_desktop_lib::rt_affinity::{
+        disable_process_timer_throttling, pin_current_thread_to_p_cores,
+    };
+    use adaptive_runner_desktop_lib::security_io::write_secure_atomic;
+
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("runtime.json");
+    write_secure_atomic(&target, br#"{"token":"boot-ephemeral","version":"3.3.0"}"#).unwrap();
+    let loaded = std::fs::read_to_string(&target).unwrap();
+    assert!(loaded.contains("3.3.0"));
+
+    assert!(disable_process_timer_throttling().is_ok());
+    assert!(pin_current_thread_to_p_cores().is_ok());
+}

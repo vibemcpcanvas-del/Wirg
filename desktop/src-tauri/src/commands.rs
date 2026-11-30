@@ -1,10 +1,14 @@
 //! Typed Tauri v2 IPC commands exposed to the Modern Black React frontend.
 
 use crate::authority::AuthorityState;
+use crate::habit_profiler::{
+    CadenceSeriesSnapshot, HabitProfilerService, HabitProfilerStatus, MouseTrajectorySample,
+};
 use crate::integrity::{IntegrityReport, IntegrityTelemetry};
 use crate::llm::{
-    load_api_key_with_workspace, propose_rules_with_options, save_api_key, AssistantProposal,
-    AssistantStatus, DEFAULT_MODEL, SUPPORTED_MODELS,
+    apply_proposal_to_keymap, load_api_key_with_workspace, propose_rules_with_context,
+    save_api_key_with_workspace, AssistantProposal, AssistantStatus, DEFAULT_MODEL,
+    SUPPORTED_MODELS,
 };
 use crate::motor::{HabitCalibration, KeystrokeSample, PlannedKeyEvent, PointerStep};
 use crate::project_store::{Project, ProjectSettings, ProjectStore};
@@ -16,13 +20,13 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 pub struct AppState {
     pub workspace: PathBuf,
     pub runtime: Arc<RunnerRuntime>,
     pub selected_model: Mutex<String>,
+    pub profiler: Arc<HabitProfilerService>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,18 +57,17 @@ pub struct RuntimeSnapshot {
     pub target_window: String,
     pub target_confirmed: bool,
     pub recent_events: Vec<ExecutedKeyEvent>,
+    #[serde(default)]
+    pub auto_pause_on_human_input: bool,
+    #[serde(default)]
+    pub state_seq: u64,
 }
 
 fn store(state: &State<'_, AppState>) -> ProjectStore {
     ProjectStore::new(&state.workspace)
 }
 
-fn now_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+
 
 fn authority_label(state: AuthorityState) -> &'static str {
     match state {
@@ -119,6 +122,8 @@ pub fn build_snapshot(runtime: &RunnerRuntime) -> RuntimeSnapshot {
         target_window: target.title,
         target_confirmed: target.confirmed,
         recent_events,
+        auto_pause_on_human_input: runtime.auto_pause_on_human_input(),
+        state_seq: crate::hub_contract::next_hub_state_seq(),
     }
 }
 
@@ -211,6 +216,7 @@ pub fn save_project(
     }
     if let Some(new_chat) = chat_history {
         project.chat_history = new_chat;
+        project.compact_context_memory();
     }
     if let Some(new_settings) = settings {
         project.settings = new_settings;
@@ -273,7 +279,25 @@ pub fn save_project_chat(
     let ps = store(&state);
     let mut project = ps.load_project(&project_id).map_err(|e| e.to_string())?;
     project.chat_history = chat_history;
+    project.compact_context_memory();
     ps.save_project(&project).map_err(|e| e.to_string())?;
+    Ok(project)
+}
+
+#[tauri::command]
+pub fn apply_assistant_proposal(
+    state: State<'_, AppState>,
+    project_id: String,
+    proposal: AssistantProposal,
+) -> Result<Project, String> {
+    let ps = store(&state);
+    let mut project = ps.load_project(&project_id).map_err(|e| e.to_string())?;
+    project.keymap_data =
+        apply_proposal_to_keymap(&project.keymap_data, &proposal).map_err(|e| e.to_string())?;
+    ps.save_project(&project).map_err(|e| e.to_string())?;
+    if ps.active_project_id().as_deref() == Some(project_id.as_str()) {
+        state.runtime.update_keymap(project.keymap_data.clone());
+    }
     Ok(project)
 }
 
@@ -315,53 +339,63 @@ pub fn start_runner(state: State<'_, AppState>) -> Result<RuntimeSnapshot, Strin
 }
 
 #[tauri::command]
-pub fn pause_runner(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
-    state.runtime.pause();
-    Ok(build_snapshot(&state.runtime))
+pub async fn pause_runner(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
+    let runtime = Arc::clone(&state.runtime);
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.pause();
+        build_snapshot(&runtime)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn trigger_human_override(state: State<'_, AppState>) -> RuntimeSnapshot {
-    state.runtime.authority.human_input(now_seconds());
+    state.runtime.authority.human_input(crate::runner::monotonic_secs());
     build_snapshot(&state.runtime)
 }
 
 #[tauri::command]
-pub fn evaluate_cadence_guard(
+pub async fn evaluate_cadence_guard(
     state: State<'_, AppState>,
     telemetry: IntegrityTelemetry,
-) -> IntegrityReport {
-    let report = state.runtime.critic.analyze(&telemetry);
-    if report.trip {
-        state.runtime.breaker.trip(report.reasons.join(", "));
-        state.runtime.authority.fail_closed();
-    }
-    report
+) -> Result<IntegrityReport, String> {
+    let runtime = Arc::clone(&state.runtime);
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = runtime.critic.analyze(&telemetry);
+        if report.trip {
+            runtime.breaker.trip(report.reasons.join(", "));
+            runtime.authority.fail_closed();
+        }
+        report
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn get_runtime_snapshot(state: State<'_, AppState>) -> RuntimeSnapshot {
-    state.runtime.authority.advance(now_seconds());
+    state.runtime.authority.advance(crate::runner::monotonic_secs());
     build_snapshot(&state.runtime)
 }
 
 #[tauri::command]
-pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> {
-    let snap = build_snapshot(&state.runtime);
-    let target = state.runtime.target_snapshot();
-    let hooks_ok = state.runtime.hooks_installed();
-    let vision_online = crate::vision_adapter::HttpWatcherGateAdapter::probe_localhost_online(
-        std::time::Duration::from_millis(200),
-    );
-    let cadence_detail = if snap.breaker_tripped {
-        format!("Tripped · {}", snap.breaker_reason)
-    } else if snap.waiting_for_focus {
-        format!("Focus Wait · {}", target.title)
-    } else if snap.active {
-        "Active · Fail-Closed".into()
-    } else {
-        "Standby · Fail-Closed".into()
-    };
+pub async fn get_adapter_status(state: State<'_, AppState>) -> Result<Vec<AdapterStatusItem>, String> {
+    let runtime = Arc::clone(&state.runtime);
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = build_snapshot(&runtime);
+        let target = runtime.target_snapshot();
+        let hooks_ok = runtime.hooks_installed();
+        let vision_online = cached_vision_probe();
+        let cadence_detail = if snap.breaker_tripped {
+            format!("Tripped · {}", snap.breaker_reason)
+        } else if snap.waiting_for_focus {
+            format!("Focus Wait · {}", target.title)
+        } else if snap.active {
+            "Active · Fail-Closed".into()
+        } else {
+            "Automation Idle · Fail-Closed".into()
+        };
     let controller_detail = if target.mode == TargetMode::Windows {
         if target.confirmed {
             format!("Armed · {}", target.title)
@@ -374,7 +408,7 @@ pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> 
             crate::platform_io::detect_platform_capabilities().recommended_backend
         )
     };
-    let hid_status = state.runtime.hid_link_status();
+    let hid_status = runtime.hid_link_status();
     vec![
         AdapterStatusItem {
             id: "visual_observer".into(),
@@ -419,6 +453,9 @@ pub fn get_adapter_status(state: State<'_, AppState>) -> Vec<AdapterStatusItem> 
             connected: snap.active && !snap.breaker_tripped,
         },
     ]
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -537,15 +574,13 @@ pub fn preview_mouse_trajectory(
 }
 
 #[tauri::command]
-pub fn propose_rules_from_chat(
+pub async fn propose_rules_from_chat(
     state: State<'_, AppState>,
     project_id: String,
     prompt: String,
     model: Option<String>,
 ) -> Result<AssistantProposal, String> {
-    let project = store(&state)
-        .load_project(&project_id)
-        .map_err(|e| e.to_string())?;
+    let workspace = state.workspace.clone();
     let selected_model = model.unwrap_or_else(|| {
         state
             .selected_model
@@ -553,32 +588,57 @@ pub fn propose_rules_from_chat(
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     });
-    let history: Vec<(String, String)> = project
-        .chat_history
-        .iter()
-        .filter_map(|item| {
-            let role = item.get("role")?.as_str()?.to_string();
-            let text = item
-                .get("text")
-                .or_else(|| item.get("content"))?
-                .as_str()?
-                .to_string();
-            Some((role, text))
-        })
-        .collect();
-    propose_rules_with_options(
-        &prompt,
-        &project.keymap_data,
-        Some(&selected_model),
-        Some(&state.workspace),
-        &history,
-    )
-    .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut project = ProjectStore::new(&workspace)
+            .load_project(&project_id)
+            .map_err(|e| e.to_string())?;
+        project.compact_context_memory();
+        let history: Vec<(String, String)> = project
+            .chat_history
+            .iter()
+            .filter_map(|item| {
+                let role = item.get("role")?.as_str()?.to_string();
+                let mut text = item
+                    .get("text")
+                    .or_else(|| item.get("content"))?
+                    .as_str()?
+                    .to_string();
+                if let Some(resolved) = item
+                    .get("proposal")
+                    .and_then(|p| p.get("resolved"))
+                    .and_then(Value::as_str)
+                {
+                    let tag = match resolved {
+                        "applied" => " [제안 상태: 적용됨]",
+                        "cancelled" => " [제안 상태: 취소됨]",
+                        _ => "",
+                    };
+                    text.push_str(tag);
+                }
+                Some((role, text))
+            })
+            .collect();
+        propose_rules_with_context(
+            &prompt,
+            &project.keymap_data,
+            Some(&selected_model),
+            Some(&workspace),
+            &history,
+            Some(&project.context_memory),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn set_assistant_api_key(api_key: String) -> Result<(), String> {
-    save_api_key(&api_key).map_err(|e| e.to_string())
+pub fn set_assistant_api_key(
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<AssistantStatus, String> {
+    save_api_key_with_workspace(&api_key, Some(&state.workspace)).map_err(|e| e.to_string())?;
+    Ok(get_assistant_status(state))
 }
 
 #[tauri::command]
@@ -629,7 +689,222 @@ pub fn get_platform_capabilities() -> crate::platform_io::PlatformCapabilities {
     crate::platform_io::detect_platform_capabilities()
 }
 
+
+#[tauri::command]
+pub fn get_profiler_status(state: State<'_, AppState>) -> HabitProfilerStatus {
+    state.profiler.status()
+}
+
+#[tauri::command]
+pub fn set_profiler_enabled(state: State<'_, AppState>, enabled: bool) -> HabitProfilerStatus {
+    state.profiler.set_enabled(enabled)
+}
+
+#[tauri::command]
+pub fn set_telemetry_logging_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> HabitProfilerStatus {
+    state.profiler.set_logging_enabled(enabled)
+}
+
+#[tauri::command]
+pub fn ingest_habit_key_sample(
+    state: State<'_, AppState>,
+    sample: KeystrokeSample,
+) -> HabitProfilerStatus {
+    if state.runtime.authority.state() != AuthorityState::Armed {
+        if let Some(cal) = state.profiler.ingest_key_sample(sample) {
+            let mut motor = state
+                .runtime
+                .motor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            motor.update_calibration(cal);
+        }
+    }
+    state.profiler.status()
+}
+
+#[tauri::command]
+pub fn ingest_habit_mouse_sample(
+    state: State<'_, AppState>,
+    sample: MouseTrajectorySample,
+) -> HabitProfilerStatus {
+    if state.runtime.authority.state() != AuthorityState::Armed {
+        if let Some(cal) = state.profiler.ingest_mouse_sample(sample) {
+            let mut motor = state
+                .runtime
+                .motor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            motor.update_calibration(cal);
+        }
+    }
+    state.profiler.status()
+}
+
+#[tauri::command]
+pub fn reset_habit_profiler(state: State<'_, AppState>) -> HabitProfilerStatus {
+    state.profiler.reset_collection()
+}
+
+#[tauri::command]
+pub fn get_cadence_series(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> CadenceSeriesSnapshot {
+    state.profiler.cadence_series(limit.unwrap_or(120))
+}
+
+#[tauri::command]
+pub fn set_auto_pause_on_human_input(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> RuntimeSnapshot {
+    state.runtime.set_auto_pause_on_human_input(enabled);
+    build_snapshot(&state.runtime)
+}
+
+#[tauri::command]
+pub fn minimize_to_tray(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+
+fn cached_vision_probe() -> bool {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
+            false,
+        ))
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.0.elapsed() < Duration::from_secs(5) {
+            return guard.1;
+        }
+        let online = crate::vision_adapter::HttpWatcherGateAdapter::probe_localhost_online(
+            Duration::from_millis(80),
+        );
+        *guard = (Instant::now(), online);
+        return online;
+    }
+    false
+}
+
 #[allow(dead_code)]
 fn _default_model_check() -> &'static str {
     DEFAULT_MODEL
+}
+
+
+#[tauri::command]
+pub fn collector_start(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+    state.profiler.set_enabled(true);
+    state.profiler.collector_status_response()
+}
+
+#[tauri::command]
+pub fn collector_pause(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+    state.profiler.set_enabled(false);
+    state.profiler.collector_status_response()
+}
+
+#[tauri::command]
+pub fn collector_status(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+    state.profiler.collector_status_response()
+}
+
+#[tauri::command]
+pub fn hub_health(state: State<'_, AppState>) -> crate::hub_contract::HubHealthResponse {
+    let snap = build_snapshot(&state.runtime);
+    let collector = state.profiler.collector_status_response();
+    let motor_stats = state.runtime.motor_policy_stats();
+    crate::hub_contract::HubHealthResponse {
+        version: "3.4.0".to_string(),
+        runner_armed: snap.active,
+        collector_enabled: collector.enabled,
+        motor_stats,
+        state_seq: crate::hub_contract::next_hub_state_seq(),
+        modules: vec![
+            crate::hub_contract::HubModuleSummary {
+                name: "hub".into(),
+                status: "healthy".into(),
+                independent_lifecycle: true,
+            },
+            crate::hub_contract::HubModuleSummary {
+                name: "collector".into(),
+                status: if collector.enabled { "collecting".into() } else { "paused".into() },
+                independent_lifecycle: true,
+            },
+            crate::hub_contract::HubModuleSummary {
+                name: "runner".into(),
+                status: if snap.active { "armed".into() } else { "disarmed".into() },
+                independent_lifecycle: true,
+            },
+            crate::hub_contract::HubModuleSummary {
+                name: "motor".into(),
+                status: "ready".into(),
+                independent_lifecycle: true,
+            },
+            crate::hub_contract::HubModuleSummary {
+                name: "calibration".into(),
+                status: "ready".into(),
+                independent_lifecycle: true,
+            },
+        ],
+    }
+}
+
+/// Phase 22 (RT-07): OpenAPI 3.1 parity command (`/v1/motor/policy`).
+#[tauri::command]
+pub fn get_motor_policy_stats(
+    state: State<'_, AppState>,
+) -> crate::motor_onnx::PolicyObservabilityStats {
+    state.runtime.motor_policy_stats()
+}
+
+/// Phase 22 (RT-07): OpenAPI 3.1 parity command (`/v1/calibration/promote`).
+#[tauri::command]
+pub async fn promote_calibration_artifact(
+    state: State<'_, AppState>,
+    artifact_path: String,
+    manifest_json: String,
+) -> Result<crate::motor_onnx::PolicyObservabilityStats, String> {
+    let runtime = Arc::clone(&state.runtime);
+    let workspace = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = std::path::PathBuf::from(artifact_path.trim());
+        let bytes = std::fs::read(&src).map_err(|e| format!("failed to read artifact: {e}"))?;
+        let manifest: crate::motor_onnx::NeuralPolicyManifest =
+            serde_json::from_str(&manifest_json)
+                .map_err(|e| format!("invalid neural policy manifest JSON: {e}"))?;
+        if manifest.artifact_sha256.trim().is_empty() {
+            return Err("artifact_sha256 must be non-empty (Fail-Closed)".into());
+        }
+        {
+            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
+            m.load_neural_artifact(&bytes, manifest.clone())?;
+        }
+        let target_dir = workspace.join(".adaptive-runner").join("models");
+        let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
+        let target_manifest = target_dir.join("manifest.json");
+        crate::security_io::write_secure_atomic(&target_bin, &bytes)
+            .map_err(|e| format!("failed to persist artifact: {e}"))?;
+        crate::security_io::write_secure_atomic(&target_manifest, manifest_json.as_bytes())
+            .map_err(|e| format!("failed to persist manifest: {e}"))?;
+        Ok(runtime.motor_policy_stats())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

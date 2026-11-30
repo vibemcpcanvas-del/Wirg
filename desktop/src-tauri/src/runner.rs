@@ -21,7 +21,19 @@ use crate::win32_io::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Phase 21 (RT-13): Process-monotonic clock in seconds (immune to Windows W32Time NTP/DST steps).
+pub fn monotonic_secs() -> f64 {
+    MONOTONIC_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// Phase 21 (RT-13): Process-monotonic clock in milliseconds (starts at >= 1_000 ms).
+pub fn monotonic_ms() -> u64 {
+    1_000u64.saturating_add(MONOTONIC_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64)
+}
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -93,6 +105,7 @@ pub struct BehaviorEngine {
     pub pools: BTreeMap<String, Vec<TimerSlot>>,
     pub open_windows: BTreeMap<String, Duration>,
     last_interval_fire: BTreeMap<String, Duration>,
+    rng_state: u64,
 }
 
 impl BehaviorEngine {
@@ -105,12 +118,45 @@ impl BehaviorEngine {
         }
     }
 
+    pub fn reset_run_timers(&mut self) {
+        self.last_interval_fire.clear();
+        if self.rng_state == 0 {
+            self.rng_state = now_millis() ^ 0x9E37_79B9_7F4A_7C15;
+        }
+    }
+
+    fn next_random_usize(&mut self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        if self.rng_state == 0 {
+            self.rng_state = now_millis() ^ 0x9E37_79B9_7F4A_7C15;
+        }
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z as usize) % len
+    }
+
     pub fn step(
         &mut self,
         km: &KeymapConfig,
         now: Duration,
         incoming_key: Option<&str>,
         signals: Option<&BTreeMap<String, f64>>,
+    ) -> BehaviorStepOutput {
+        self.step_with_motor(km, now, incoming_key, signals, None)
+    }
+
+    pub fn step_with_motor(
+        &mut self,
+        km: &KeymapConfig,
+        now: Duration,
+        incoming_key: Option<&str>,
+        signals: Option<&BTreeMap<String, f64>>,
+        mut motor: Option<&mut HumanMotorEngine>,
     ) -> BehaviorStepOutput {
         self.sync_keymap(km);
         let mut out = BehaviorStepOutput::default();
@@ -132,6 +178,9 @@ impl BehaviorEngine {
         let mut consumed_key = false;
 
         // 3. Evaluate behavior rules ordered by descending priority (stable).
+        // Snapshot state variables before the tick so CycleVar/SetVar in one rule does not
+        // cascade into sibling OnInterval rules within the exact same millisecond.
+        let vars_snapshot = self.vars.clone();
         let mut ordered: Vec<&BehaviorRule> = km.behavior_rules.iter().collect();
         ordered.sort_by(|a, b| b.priority.cmp(&a.priority));
 
@@ -149,7 +198,7 @@ impl BehaviorEngine {
             ) {
                 continue;
             }
-            if !self.guards_match(&rule.guards, now) {
+            if !self.guards_match(&rule.guards, &vars_snapshot, now) {
                 continue;
             }
 
@@ -210,6 +259,19 @@ impl BehaviorEngine {
                     BehaviorEffect::DispatchKeys { keys } => {
                         out.dispatched_keys.extend(keys.iter().cloned());
                     }
+                    BehaviorEffect::DispatchRandomKey { keys } => {
+                        if !keys.is_empty() {
+                            let chosen = if let Some(ref mut m) = motor {
+                                m.choose_human_weighted_key(keys)
+                            } else {
+                                let idx = self.next_random_usize(keys.len());
+                                Some(keys[idx].clone())
+                            };
+                            if let Some(k) = chosen {
+                                out.dispatched_keys.push(k);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -269,7 +331,12 @@ impl BehaviorEngine {
         }
     }
 
-    fn guards_match(&self, guards: &[BehaviorGuard], now: Duration) -> bool {
+    fn guards_match(
+        &self,
+        guards: &[BehaviorGuard],
+        vars_snapshot: &BTreeMap<String, f64>,
+        now: Duration,
+    ) -> bool {
         for guard in guards {
             let ok = match guard {
                 BehaviorGuard::VarCompare {
@@ -277,7 +344,7 @@ impl BehaviorEngine {
                     operator,
                     value,
                 } => {
-                    let cur = self.vars.get(var).copied().unwrap_or(0.0);
+                    let cur = vars_snapshot.get(var).copied().unwrap_or(0.0);
                     compare_operator(operator, cur, *value)
                 }
                 BehaviorGuard::WindowOpen { window_id } => self
@@ -393,6 +460,8 @@ impl BehaviorEngine {
 
 pub struct RunnerRuntime {
     pub authority: ControlAuthority,
+    pub pressed_ledger: Arc<crate::motor_v3::PressedKeyLedger>,
+    pub event_timeline: Mutex<crate::motor_v3::EventTimelineScheduler>,
     pub breaker: CircuitBreaker,
     pub critic: IntegrityCritic,
     pub sandbox: VirtualSandboxAdapter,
@@ -404,6 +473,7 @@ pub struct RunnerRuntime {
     pub last_status_detail: Mutex<String>,
     pub last_benchmark_report: Mutex<Option<BenchmarkReport>>,
     pub waiting_for_focus: AtomicBool,
+    auto_pause_on_human_input: AtomicBool,
     pub recent_events: Mutex<VecDeque<ExecutedKeyEvent>>,
     pub total_dispatched: AtomicUsize,
     pub safety_gate: Mutex<Option<Arc<dyn SafetyGateAdapter>>>,
@@ -413,6 +483,7 @@ pub struct RunnerRuntime {
     worker_active: Arc<AtomicBool>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     observers: Mutex<(Option<DispatchObserver>, Option<StateObserver>)>,
+    habit_profiler: Mutex<Option<Arc<crate::habit_profiler::HabitProfilerService>>>,
     #[cfg(target_os = "windows")]
     hook_guard: Mutex<Option<crate::win32_io::win32_native::GlobalHookGuard>>,
     #[cfg(target_os = "windows")]
@@ -423,6 +494,8 @@ impl RunnerRuntime {
     pub fn new(motor: HumanMotorEngine) -> Arc<Self> {
         Arc::new(Self {
             authority: ControlAuthority::new(),
+            pressed_ledger: Arc::new(crate::motor_v3::PressedKeyLedger::new()),
+            event_timeline: Mutex::new(crate::motor_v3::EventTimelineScheduler::new()),
             breaker: CircuitBreaker::new(),
             critic: IntegrityCritic::default(),
             sandbox: VirtualSandboxAdapter::new(),
@@ -434,6 +507,7 @@ impl RunnerRuntime {
             last_status_detail: Mutex::new("Standby".to_string()),
             last_benchmark_report: Mutex::new(None),
             waiting_for_focus: AtomicBool::new(false),
+            auto_pause_on_human_input: AtomicBool::new(true),
             recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             total_dispatched: AtomicUsize::new(0),
             safety_gate: Mutex::new(None),
@@ -443,6 +517,7 @@ impl RunnerRuntime {
             worker_active: Arc::new(AtomicBool::new(false)),
             worker_handle: Mutex::new(None),
             observers: Mutex::new((None, None)),
+            habit_profiler: Mutex::new(None),
             #[cfg(target_os = "windows")]
             hook_guard: Mutex::new(None),
             #[cfg(target_os = "windows")]
@@ -471,6 +546,29 @@ impl RunnerRuntime {
     pub fn set_observers(&self, on_dispatch: DispatchObserver, on_state: StateObserver) {
         let mut guard = self.observers.lock().unwrap_or_else(|e| e.into_inner());
         *guard = (Some(on_dispatch), Some(on_state));
+    }
+
+    pub fn motor_policy_stats(&self) -> crate::motor_onnx::PolicyObservabilityStats {
+        self.motor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy_stats()
+    }
+
+    pub fn set_habit_profiler(&self, profiler: Arc<crate::habit_profiler::HabitProfilerService>) {
+        *self
+            .habit_profiler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(profiler);
+    }
+
+    pub fn set_auto_pause_on_human_input(&self, enabled: bool) {
+        self.auto_pause_on_human_input
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn auto_pause_on_human_input(&self) -> bool {
+        self.auto_pause_on_human_input.load(Ordering::Acquire)
     }
 
     pub fn step_behavior_at(
@@ -639,7 +737,7 @@ impl RunnerRuntime {
             let Some(runtime) = runtime.upgrade() else {
                 return;
             };
-            runtime.handle_raw_input_event(event, &event_guard, now_seconds());
+            runtime.handle_raw_input_event(event, &event_guard, monotonic_secs());
         })
         .map_err(|error| error.to_string())?;
         crate::win32_io::win32_native::set_raw_input_attribution_active(true);
@@ -707,7 +805,7 @@ impl RunnerRuntime {
         };
         let was_armed = self.authority.state() == AuthorityState::Armed;
         self.process_human_input(virtual_key, now_s);
-        if was_armed {
+        if was_armed && self.auto_pause_on_human_input.load(Ordering::Acquire) {
             let controller = self
                 .hid_controller
                 .lock()
@@ -749,6 +847,9 @@ impl RunnerRuntime {
                             }
                         }
                         HookSignal::Shutdown => {
+                            rt.pressed_ledger.trigger_abort();
+                            let _ = rt.pressed_ledger.atomic_drain_all();
+                            rt.event_timeline.lock().unwrap_or_else(|e| e.into_inner()).clear();
                             rt.pause();
                             *rt.last_status_detail
                                 .lock()
@@ -757,7 +858,73 @@ impl RunnerRuntime {
                             rt.notify_state();
                         }
                         HookSignal::HumanInput(maybe_vk) => {
-                            rt.process_human_input(maybe_vk, now_seconds());
+                            rt.process_human_input(maybe_vk, monotonic_secs());
+                        }
+                        HookSignal::HumanKeyHabit {
+                            vk_code,
+                            pressed,
+                            time_ms,
+                        } => {
+                            if rt.authority.state() != AuthorityState::Armed {
+                                if let Some(key_name) = vk_to_key_name(vk_code as u16) {
+                                    let prof = rt
+                                        .habit_profiler
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    if let Some(profiler) = prof {
+                                        if let Some(cal) =
+                                            profiler.admit_and_record_key_event(
+                                                crate::provenance::EventProvenance::HumanPhysical { device_handle: 1 },
+                                                &key_name,
+                                                pressed,
+                                                time_ms,
+                                            )
+                                        {
+                                            let mut m = rt
+                                                .motor
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            m.update_calibration(cal);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HookSignal::HumanMouseHabit {
+                            x,
+                            y,
+                            kind,
+                            time_ms,
+                        } => {
+                            if rt.authority.state() != AuthorityState::Armed {
+                                use crate::win32_io::win32_native::MouseHookKind;
+                                let kind_code = match kind {
+                                    MouseHookKind::Move => 0,
+                                    MouseHookKind::LeftDown => 1,
+                                    MouseHookKind::LeftUp => 2,
+                                };
+                                let prof = rt
+                                    .habit_profiler
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if let Some(profiler) = prof {
+                                    if let Some(cal) = profiler.admit_and_record_mouse_event(
+                                        crate::provenance::EventProvenance::HumanPhysical { device_handle: 1 },
+                                        x,
+                                        y,
+                                        kind_code,
+                                        time_ms,
+                                    ) {
+                                        let mut m = rt
+                                            .motor
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        m.update_calibration(cal);
+                                    }
+                                }
+                            }
                         }
                     }
                 },
@@ -782,6 +949,9 @@ impl RunnerRuntime {
                 }
                 q.push_back(kname);
             }
+        }
+        if !self.auto_pause_on_human_input.load(Ordering::Acquire) {
+            return;
         }
         if self.authority.human_input(now) {
             *self
@@ -845,6 +1015,9 @@ impl RunnerRuntime {
         // Only enable human-override mouse/key hook when targeting an external Windows app,
         // or keep hotkey watch always on while armed flag mirrors target safety.
         self.set_hook_armed(target.mode == TargetMode::Windows);
+        if let Some(prof) = self.habit_profiler.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            prof.notify_runner_armed(monotonic_ms());
+        }
 
         *self
             .last_status_detail
@@ -860,7 +1033,10 @@ impl RunnerRuntime {
             let rt = Arc::clone(self);
             let handle = thread::Builder::new()
                 .name("adaptive-runner-worker".into())
-                .spawn(move || rt.run_loop())
+                .spawn(move || {
+                    let _ = crate::rt_affinity::pin_current_thread_to_p_cores();
+                    rt.run_loop();
+                })
                 .map_err(|e| format!("실행 스레드 시작 실패: {e}"))?;
             *self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         }
@@ -871,6 +1047,9 @@ impl RunnerRuntime {
     pub fn pause(&self) {
         self.authority.fail_closed();
         self.set_hook_armed(false);
+        if let Some(prof) = self.habit_profiler.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            prof.notify_runner_disarmed(monotonic_ms());
+        }
         self.waiting_for_focus.store(false, Ordering::Release);
         self.worker_active.store(false, Ordering::Release);
         *self
@@ -942,12 +1121,26 @@ impl RunnerRuntime {
         let mut prev_press_at: Option<Instant> = None;
         let mut prev_dwell_ms: Option<u32> = None;
         let mut prev_dispatched_key: Option<String> = None;
+        {
+            let mut engine = self
+                .behavior_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            engine.reset_run_timers();
+        }
         let loop_start = Instant::now();
         let mut pending_behavior_keys: VecDeque<(String, String)> = VecDeque::new();
 
         while self.worker_active.load(Ordering::Acquire) {
+            #[cfg(target_os = "windows")]
+            if crate::win32_io::win32_native::take_atomic_emergency_shutdown() {
+                self.pressed_ledger.trigger_abort();
+                let _ = self.pressed_ledger.atomic_drain_all();
+                self.authority.fail_closed();
+                break;
+            }
             let now_mono = Instant::now();
-            let now_epoch = now_seconds();
+            let now_epoch = monotonic_secs();
             self.authority.advance(now_epoch);
 
             if self.breaker.is_tripped() {
@@ -997,12 +1190,15 @@ impl RunnerRuntime {
                     .behavior_engine
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let step_out = engine.step(
+                let mut motor_guard = self.motor.lock().unwrap_or_else(|e| e.into_inner());
+                let step_out = engine.step_with_motor(
                     &km,
                     now_mono.duration_since(loop_start),
                     incoming_hook_key.as_deref(),
                     Some(&signals),
+                    Some(&mut *motor_guard),
                 );
+                drop(motor_guard);
                 let label = step_out
                     .fired_rule_ids
                     .first()
@@ -1284,19 +1480,35 @@ impl RunnerRuntime {
                     }
                 }
                 Err(IoError::FocusMismatch { expected, actual }) => {
-                    self.waiting_for_focus.store(true, Ordering::Release);
+                    if matches!(source, DispatchSource::BehaviorRule) {
+                        pending_behavior_keys.push_front(("BEHAVIOR".to_string(), key));
+                    }
+                    let was_waiting = self.waiting_for_focus.swap(true, Ordering::AcqRel);
                     let actual_label = if actual.is_empty() { "없음" } else { &actual };
-                    *self
-                        .last_status_detail
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
+                    let next_detail =
                         format!("포커스 대기 중: '{expected}' (현재 창: '{actual_label}')");
-                    self.notify_state();
-                    thread::sleep(Duration::from_millis(120));
+                    let changed = {
+                        let mut detail = self
+                            .last_status_detail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *detail != next_detail {
+                            *detail = next_detail;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !was_waiting || changed {
+                        self.notify_state();
+                    }
+                    thread::sleep(Duration::from_millis(220));
                 }
                 Err(IoError::Authority(_)) => {
-                    self.notify_state();
-                    thread::sleep(Duration::from_millis(80));
+                    if matches!(source, DispatchSource::BehaviorRule) {
+                        pending_behavior_keys.push_front(("BEHAVIOR".to_string(), key));
+                    }
+                    thread::sleep(Duration::from_millis(120));
                 }
                 Err(err) => {
                     self.waiting_for_focus.store(false, Ordering::Release);
@@ -1333,12 +1545,6 @@ fn select_round_robin_key(rule: &InputRule, cursor: usize) -> Option<(String, us
     Some((rule.keys[index].clone(), (index + 1) % rule.keys.len()))
 }
 
-fn now_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -1775,4 +1981,76 @@ mod tests {
         rt.authority.advance(109.0);
         assert_eq!(rt.authority.state(), AuthorityState::HumanTakeoverDebounce);
     }
+
+    #[test]
+    fn behavior_interval_cycle_fires_one_key_per_interval_without_cascading() {
+        use crate::rules::{BehaviorEffect, BehaviorGuard, BehaviorRule, RuleTrigger, StateVarDef};
+
+        let mut km = KeymapConfig::default();
+        km.state_vars.push(StateVarDef {
+            name: "asd_cycle_pos".into(),
+            initial: 1.0,
+        });
+        for (idx, (pos, key)) in [(1.0, "a"), (2.0, "s"), (3.0, "d")].into_iter().enumerate() {
+            km.behavior_rules.push(BehaviorRule {
+                id: format!("asd_{idx}"),
+                priority: 10,
+                trigger: RuleTrigger::OnInterval { seconds: 10.0 },
+                guards: vec![BehaviorGuard::VarCompare {
+                    var: "asd_cycle_pos".into(),
+                    operator: "eq".into(),
+                    value: pos,
+                }],
+                effects: vec![
+                    BehaviorEffect::DispatchKeys {
+                        keys: vec![key.into()],
+                    },
+                    BehaviorEffect::CycleVar {
+                        var: "asd_cycle_pos".into(),
+                        min: 1,
+                        max: 3,
+                        step: 1,
+                    },
+                ],
+            });
+        }
+
+        let mut engine = BehaviorEngine::default();
+        let step0 = engine.step(&km, Duration::from_secs(0), None, None);
+        assert_eq!(step0.dispatched_keys, vec!["a"]);
+        let step1 = engine.step(&km, Duration::from_secs(10), None, None);
+        assert_eq!(step1.dispatched_keys, vec!["s"]);
+        let step2 = engine.step(&km, Duration::from_secs(20), None, None);
+        assert_eq!(step2.dispatched_keys, vec!["d"]);
+    }
+
+
+    #[test]
+    fn behavior_dispatch_random_key_emits_single_key_from_choices() {
+        use crate::rules::{BehaviorEffect, BehaviorRule, RuleTrigger};
+
+        let mut km = KeymapConfig::default();
+        km.behavior_rules.push(BehaviorRule {
+            id: "rand_asd".into(),
+            priority: 10,
+            trigger: RuleTrigger::OnInterval { seconds: 10.0 },
+            guards: vec![],
+            effects: vec![BehaviorEffect::DispatchRandomKey {
+                keys: vec!["a".into(), "s".into(), "d".into()],
+            }],
+        });
+
+        let mut engine = BehaviorEngine::default();
+        engine.rng_state = 42;
+        let mut seen = BTreeSet::new();
+        for step_idx in 0..12 {
+            let out = engine.step(&km, Duration::from_secs(step_idx * 10), None, None);
+            assert_eq!(out.dispatched_keys.len(), 1);
+            let k = &out.dispatched_keys[0];
+            assert!(matches!(k.as_str(), "a" | "s" | "d"));
+            seen.insert(k.clone());
+        }
+        assert!(seen.len() >= 2, "expected random variety across a/s/d, got {seen:?}");
+    }
+
 }

@@ -11,6 +11,8 @@ import {
 import {
   AdapterStatusItem,
   AssistantStatus,
+  CadenceSeriesSnapshot,
+  HabitProfilerStatus,
   ExecutedKeyEvent,
   HidSerialPortItem,
   InputRule,
@@ -18,6 +20,7 @@ import {
   QueuedInputItem,
   RuntimeSnapshot,
   WindowTarget,
+  applyAssistantProposal,
   configureTarget,
   connectHidAdapter,
   createProject,
@@ -27,9 +30,15 @@ import {
   getAdapterStatus,
   getHidSerialPorts,
   getAssistantStatus,
+  getCadenceSeries,
+  getPlatformCapabilities,
+  getProfilerStatus,
   getRuntimeSnapshot,
+  ingestHabitKeySample,
+  ingestHabitMouseSample,
   importProjectJson,
   listProjects,
+  minimizeToTray,
   pauseRunner,
   previewInputQueue,
   proposeRulesFromChat,
@@ -37,9 +46,13 @@ import {
   saveProject,
   saveProjectChat,
   saveProjectRules,
+  resetHabitProfiler,
   setActiveProject,
   setAssistantApiKey,
   setAssistantModel,
+  setAutoPauseOnHumanInput,
+  setProfilerEnabled,
+  setTelemetryLoggingEnabled,
   startRunner,
   subscribeRunnerEvents,
 } from "./ipc/client";
@@ -47,6 +60,7 @@ import { AdapterStrip } from "./components/AdapterStrip";
 import { AssistantDrawer } from "./components/AssistantDrawer";
 import { InputQueueBar } from "./components/InputQueueBar";
 import { KeyboardReactor } from "./components/KeyboardReactor";
+import { RibbonMenu, type RibbonTab } from "./components/RibbonMenu";
 import {
   RuleEditorModal,
   type ManualPoolPolicy,
@@ -126,6 +140,17 @@ export default function App() {
     available_models: ["gpt-6-luna", "gemini-3-8-flash", "deepseek-v4-1-flash-1017"],
   });
   const [showAiSettings, setShowAiSettings] = useState<boolean>(false);
+  const [ribbonTab, setRibbonTab] = useState<RibbonTab>(null);
+  const [profilerStatus, setProfilerStatus] = useState<HabitProfilerStatus | null>(null);
+  const [nativeWin32Host, setNativeWin32Host] = useState<boolean>(false);
+  const lastSnapshotSeqRef = React.useRef<number>(0);
+  const applySnapshotFenced = (next: RuntimeSnapshot) => {
+    const seq = next.state_seq ?? 0;
+    if (seq > 0 && seq < lastSnapshotSeqRef.current) return;
+    if (seq > 0) lastSnapshotSeqRef.current = seq;
+    setSnapshot(next);
+  };
+  const [cadenceSeries, setCadenceSeries] = useState<CadenceSeriesSnapshot | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState<string>("");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -188,14 +213,19 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [loaded, winList, aStatus, snap, adapterList, serialPorts] = await Promise.all([
-          listProjects(),
-          enumerateWindows(),
-          getAssistantStatus(),
-          getRuntimeSnapshot(),
-          getAdapterStatus(),
-          getHidSerialPorts(),
-        ]);
+        const [loaded, winList, aStatus, snap, adapterList, serialPorts, profStatus, seriesSnap, caps] =
+          await Promise.all([
+            listProjects(),
+            enumerateWindows(),
+            getAssistantStatus(),
+            getRuntimeSnapshot(),
+            getAdapterStatus(),
+            getHidSerialPorts(),
+            getProfilerStatus(),
+            getCadenceSeries(120),
+            getPlatformCapabilities(),
+          ]);
+        setNativeWin32Host(caps.os === "windows" && caps.native_io_compiled);
         const effectiveWindows = winList.length > 0 ? winList : windows;
         if (winList.length > 0) setWindows(winList);
         setProjects(loaded);
@@ -208,6 +238,8 @@ export default function App() {
         setAdapters(adapterList);
         setHidPorts(serialPorts);
         setSelectedHidPort(serialPorts[0]?.port_name ?? "");
+        setProfilerStatus(profStatus);
+        setCadenceSeries(seriesSnap);
       } catch (err) {
         setErrorText(String(err));
       }
@@ -216,10 +248,12 @@ export default function App() {
 
   // Subscribe to real-time backend dispatch & authority state events (plus light sync fallback while active).
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
     let highlightTimer: number | undefined;
     void subscribeRunnerEvents(
       (ev) => {
+        if (disposed) return;
         setActiveKey(ev.key.toUpperCase());
         if (highlightTimer) window.clearTimeout(highlightTimer);
         highlightTimer = window.setTimeout(
@@ -227,20 +261,22 @@ export default function App() {
           Math.max(110, ev.dwell_ms + 40)
         );
         setRecentEvents((prev) => [...prev.slice(-15), ev]);
-        if (activeId) {
-          void previewInputQueue(activeId).then(setQueue).catch(() => {});
-        }
       },
       (snap) => {
-        setSnapshot(snap);
+        if (disposed) return;
+        applySnapshotFenced(snap);
         if (snap.recent_events) setRecentEvents(snap.recent_events);
-        void getAdapterStatus().then(setAdapters).catch(() => {});
       }
     ).then((fn) => {
-      cleanup = fn;
+      if (disposed) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
     });
 
     return () => {
+      disposed = true;
       if (highlightTimer) window.clearTimeout(highlightTimer);
       cleanup?.();
     };
@@ -254,8 +290,16 @@ export default function App() {
           setAdapters(adapterList);
           if (running) {
             const snap = await getRuntimeSnapshot();
-            setSnapshot(snap);
+            applySnapshotFenced(snap);
             setRecentEvents(snap.recent_events ?? []);
+          }
+          if (ribbonTab === "profiler" || ribbonTab === "archive") {
+            const ps = await getProfilerStatus();
+            setProfilerStatus(ps);
+          }
+          if (ribbonTab === "monitor" || ribbonTab === "archive" || running) {
+            const series = await getCadenceSeries(120);
+            setCadenceSeries(series);
           }
         } catch {
           // ignore transient poll failures
@@ -263,7 +307,170 @@ export default function App() {
       })();
     }, running ? 650 : 2500);
     return () => window.clearInterval(poll);
-  }, [running]);
+  }, [running, ribbonTab]);
+
+  // Silent background keyboard & mouse habit collector (default ON, auto-pauses on convergence,
+  // never collects while synthetic runner is active).
+  const nativeHookConnected = adapters.some((a) => a.id === "sensor_hook" && a.connected);
+
+  useEffect(() => {
+    // On Windows with Win32 LL Hook active, global hardware-only collection runs in Rust
+    // (including while minimized to system tray), so skip DOM collection to avoid double-counting.
+    const canCollect =
+      !nativeWin32Host &&
+      !nativeHookConnected &&
+      !running &&
+      (profilerStatus?.enabled ?? true) &&
+      (profilerStatus?.state ?? "collecting") === "collecting";
+    if (!canCollect) return;
+
+    const keyDownTimes = new Map<string, number>();
+    let lastKeyUpTime: number | null = null;
+    let lastKeyName: string | null = null;
+
+    let moveStartTime: number | null = null;
+    let moveStartX = 0;
+    let moveStartY = 0;
+    let lastMoveX = 0;
+    let lastMoveY = 0;
+    let pathLength = 0;
+    let maxDistFromStart = 0;
+    let pointerDownTime: number | null = null;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (!keyDownTimes.has(e.code)) {
+        keyDownTimes.set(e.code, performance.now());
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const downAt = keyDownTimes.get(e.code);
+      if (downAt === undefined) return;
+      keyDownTimes.delete(e.code);
+      const now = performance.now();
+      const dwell = Math.max(15, Math.min(1200, now - downAt));
+      const flight =
+        lastKeyUpTime !== null ? Math.max(40, Math.min(4000, downAt - lastKeyUpTime)) : 260;
+      const keyLabel = e.key === " " ? "SPACE" : e.key.length === 1 ? e.key.toLowerCase() : e.code;
+      const prevKey = lastKeyName;
+      lastKeyUpTime = now;
+      lastKeyName = keyLabel;
+
+      void ingestHabitKeySample({
+        key: keyLabel,
+        prev_key: prevKey,
+        dwell_ms: dwell,
+        flight_ms: flight,
+      })
+        .then(setProfilerStatus)
+        .catch(() => {});
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const now = performance.now();
+      if (moveStartTime === null) {
+        moveStartTime = now;
+        moveStartX = e.clientX;
+        moveStartY = e.clientY;
+        lastMoveX = e.clientX;
+        lastMoveY = e.clientY;
+        pathLength = 0;
+        maxDistFromStart = 0;
+        return;
+      }
+      const step = Math.hypot(e.clientX - lastMoveX, e.clientY - lastMoveY);
+      pathLength += step;
+      lastMoveX = e.clientX;
+      lastMoveY = e.clientY;
+      const dist = Math.hypot(e.clientX - moveStartX, e.clientY - moveStartY);
+      if (dist > maxDistFromStart) maxDistFromStart = dist;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      pointerDownTime = performance.now();
+      if (moveStartTime === null) {
+        moveStartTime = pointerDownTime;
+        moveStartX = e.clientX;
+        moveStartY = e.clientY;
+        lastMoveX = e.clientX;
+        lastMoveY = e.clientY;
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      const now = performance.now();
+      const clickDwell =
+        pointerDownTime !== null ? Math.max(15, Math.min(600, now - pointerDownTime)) : 65;
+      pointerDownTime = null;
+      if (moveStartTime !== null) {
+        const directDist = Math.hypot(e.clientX - moveStartX, e.clientY - moveStartY);
+        const duration = Math.max(25, Math.min(3500, now - moveStartTime));
+        if (directDist >= 16) {
+          const curvature = pathLength > directDist ? pathLength / directDist : 1.0;
+          const overshoot =
+            maxDistFromStart > directDist ? (maxDistFromStart - directDist) / directDist : 0.0;
+          void ingestHabitMouseSample({
+            distance_px: directDist,
+            target_width_px: 36,
+            duration_ms: duration,
+            curvature_ratio: Math.min(2.5, curvature),
+            overshoot_ratio: Math.min(0.5, overshoot),
+            click_dwell_ms: clickDwell,
+          })
+            .then(setProfilerStatus)
+            .catch(() => {});
+        }
+      }
+      moveStartTime = null;
+      pathLength = 0;
+      maxDistFromStart = 0;
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("pointerup", onPointerUp, { passive: true });
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [nativeWin32Host, nativeHookConnected, running, profilerStatus?.enabled, profilerStatus?.state]);
+
+  async function handleToggleProfiler(enabled: boolean) {
+    try {
+      setProfilerStatus(await setProfilerEnabled(enabled));
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  }
+
+  async function handleToggleLogging(enabled: boolean) {
+    try {
+      setProfilerStatus(await setTelemetryLoggingEnabled(enabled));
+      if (ribbonTab === "monitor") {
+        setCadenceSeries(await getCadenceSeries(120));
+      }
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  }
+
+  async function handleResetProfiler() {
+    try {
+      setProfilerStatus(await resetHabitProfiler());
+      flashSaved("✓ 습관 수집 재시작됨");
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  }
 
   async function refreshHidPorts() {
     try {
@@ -335,7 +542,7 @@ export default function App() {
       const updated = await saveProject({
         projectId: activeProject.meta.project_id,
         title: activeProject.meta.title,
-        rules: activeProject.keymap_data.input_rules,
+        rules: activeProject.keymap_data.input_rules ?? [],
         chatHistory: messages as unknown as Record<string, unknown>[],
         settings: {
           target_mode: isWindowsTarget ? "windows" : "virtual",
@@ -535,7 +742,7 @@ export default function App() {
   async function handleRemoveRule(index: number) {
     if (!activeProject) return;
     try {
-      const nextRules = activeProject.keymap_data.input_rules.filter((_, i) => i !== index);
+      const nextRules = (activeProject.keymap_data.input_rules ?? []).filter((_, i) => i !== index);
       const updated = await saveProjectRules(activeProject.meta.project_id, nextRules);
       setProjects((prev) =>
         prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
@@ -560,7 +767,7 @@ export default function App() {
           return;
         }
         const nextRules: InputRule[] = [
-          ...activeProject.keymap_data.input_rules,
+          ...(activeProject.keymap_data.input_rules ?? []),
           {
             keys: [key],
             minimum_interval_seconds: Math.min(0.5, sec),
@@ -668,40 +875,21 @@ export default function App() {
     const targetMsg = messages.find((m) => m.id === messageId);
     if (!targetMsg?.proposal || targetMsg.proposal.resolved) return;
     try {
-      const nextRules = [
-        ...activeProject.keymap_data.input_rules,
-        ...targetMsg.proposal.rules,
-      ];
-      const hasPrimitives =
-        (targetMsg.proposal.stateVars?.length ?? 0) > 0 ||
-        (targetMsg.proposal.timerPools?.length ?? 0) > 0 ||
-        (targetMsg.proposal.reactionWindows?.length ?? 0) > 0 ||
-        (targetMsg.proposal.behaviorRules?.length ?? 0) > 0;
-      const updated = hasPrimitives
-        ? await saveProject({
-            projectId: activeProject.meta.project_id,
-            keymapData: {
-              ...activeProject.keymap_data,
-              input_rules: nextRules,
-              state_vars: [
-                ...(activeProject.keymap_data.state_vars ?? []),
-                ...(targetMsg.proposal.stateVars ?? []),
-              ],
-              timer_pools: [
-                ...(activeProject.keymap_data.timer_pools ?? []),
-                ...(targetMsg.proposal.timerPools ?? []),
-              ],
-              reaction_windows: [
-                ...(activeProject.keymap_data.reaction_windows ?? []),
-                ...(targetMsg.proposal.reactionWindows ?? []),
-              ],
-              behavior_rules: [
-                ...(activeProject.keymap_data.behavior_rules ?? []),
-                ...(targetMsg.proposal.behaviorRules ?? []),
-              ],
-            },
-          })
-        : await saveProjectRules(activeProject.meta.project_id, nextRules);
+      const updated = await applyAssistantProposal(activeProject.meta.project_id, {
+        explanation: targetMsg.text,
+        proposed_rules: targetMsg.proposal.rules ?? [],
+        proposed_state_vars: targetMsg.proposal.stateVars ?? [],
+        proposed_timer_pools: targetMsg.proposal.timerPools ?? [],
+        proposed_reaction_windows: targetMsg.proposal.reactionWindows ?? [],
+        proposed_behavior_rules: targetMsg.proposal.behaviorRules ?? [],
+        remove_rule_keys: targetMsg.proposal.removeRuleKeys ?? [],
+        remove_state_vars: targetMsg.proposal.removeStateVars ?? [],
+        remove_timer_pools: targetMsg.proposal.removeTimerPools ?? [],
+        remove_reaction_windows: targetMsg.proposal.removeReactionWindows ?? [],
+        remove_behavior_rules: targetMsg.proposal.removeBehaviorRules ?? [],
+        used_remote_llm: targetMsg.proposal.usedRemote,
+        model_used: targetMsg.proposal.modelUsed,
+      });
       setProjects((prev) =>
         prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
       );
@@ -753,13 +941,27 @@ export default function App() {
           role: "assistant",
           text: res.explanation,
           proposal:
-            res.proposed_rules.length > 0 || (res.proposed_behavior_rules?.length ?? 0) > 0
+            (res.proposed_rules?.length ?? 0) > 0 ||
+            (res.proposed_behavior_rules?.length ?? 0) > 0 ||
+            (res.proposed_state_vars?.length ?? 0) > 0 ||
+            (res.proposed_timer_pools?.length ?? 0) > 0 ||
+            (res.proposed_reaction_windows?.length ?? 0) > 0 ||
+            (res.remove_rule_keys?.length ?? 0) > 0 ||
+            (res.remove_state_vars?.length ?? 0) > 0 ||
+            (res.remove_timer_pools?.length ?? 0) > 0 ||
+            (res.remove_reaction_windows?.length ?? 0) > 0 ||
+            (res.remove_behavior_rules?.length ?? 0) > 0
               ? {
-                  rules: res.proposed_rules,
+                  rules: res.proposed_rules ?? [],
                   stateVars: res.proposed_state_vars,
                   timerPools: res.proposed_timer_pools,
                   reactionWindows: res.proposed_reaction_windows,
                   behaviorRules: res.proposed_behavior_rules,
+                  removeRuleKeys: res.remove_rule_keys,
+                  removeStateVars: res.remove_state_vars,
+                  removeTimerPools: res.remove_timer_pools,
+                  removeReactionWindows: res.remove_reaction_windows,
+                  removeBehaviorRules: res.remove_behavior_rules,
                   modelUsed: res.model_used,
                   usedRemote: res.used_remote_llm,
                 }
@@ -782,10 +984,11 @@ export default function App() {
   async function handleSaveApiKey(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await setAssistantApiKey(apiKeyDraft);
+      const nextStatus = await setAssistantApiKey(apiKeyDraft);
       setApiKeyDraft("");
-      setAssistantStatus(await getAssistantStatus());
+      setAssistantStatus(nextStatus);
       setShowAiSettings(false);
+      flashSaved(nextStatus.has_api_key ? "✓ API 키 연결됨" : "✓ API 키 삭제됨");
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -978,6 +1181,26 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      <RibbonMenu
+        activeTab={ribbonTab}
+        onSelectTab={(tab) => {
+          setRibbonTab(tab);
+          if (tab === "monitor" || tab === "archive") {
+            void getCadenceSeries(120).then(setCadenceSeries).catch(() => {});
+          }
+        }}
+        profilerStatus={profilerStatus}
+        cadenceSeries={cadenceSeries}
+        onToggleProfiler={(enabled) => void handleToggleProfiler(enabled)}
+        onToggleLogging={(enabled) => void handleToggleLogging(enabled)}
+        onResetProfiler={() => void handleResetProfiler()}
+        onMinimizeToTray={() => void minimizeToTray()}
+        autoPauseOnHumanInput={Boolean(snapshot?.auto_pause_on_human_input)}
+        onToggleAutoPause={(enabled) => {
+          void setAutoPauseOnHumanInput(enabled).then(setSnapshot).catch((err) => setErrorText(String(err)));
+        }}
+      />
 
       {/* Main Split */}
       <div className="flex-1 flex min-h-0">

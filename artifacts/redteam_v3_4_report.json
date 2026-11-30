@@ -1,0 +1,156 @@
+{
+  "test_1_lock_and_blocking": {
+    "file_stats": {
+      "runner.rs": {
+        "lock_calls": 19,
+        "try_lock_calls": 0,
+        "sleep_calls": 8
+      },
+      "habit_profiler.rs": {
+        "lock_calls": 13,
+        "try_lock_calls": 0,
+        "sleep_calls": 0
+      },
+      "commands.rs": {
+        "lock_calls": 1,
+        "try_lock_calls": 0,
+        "sleep_calls": 0
+      },
+      "win32_io.rs": {
+        "lock_calls": 1,
+        "try_lock_calls": 4,
+        "sleep_calls": 1
+      },
+      "hid_bridge.rs": {
+        "lock_calls": 3,
+        "try_lock_calls": 0,
+        "sleep_calls": 1
+      },
+      "raw_input_guard.rs": {
+        "lock_calls": 1,
+        "try_lock_calls": 0,
+        "sleep_calls": 0
+      },
+      "arlog_store.rs": {
+        "lock_calls": 1,
+        "try_lock_calls": 0,
+        "sleep_calls": 0
+      }
+    },
+    "nested_lock_chains": {
+      "runner.rs: self.hook_guard -> self.active_keymap": 1,
+      "runner.rs: self.observers -> self.recent_events": 1,
+      "runner.rs: self.worker_handle -> self.habit_profiler": 1
+    },
+    "try_lock_drop_sites": [
+      {
+        "id": "LOCK-TRY-DROP",
+        "file": "win32_io.rs",
+        "line": 1174,
+        "detail": "if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {"
+      },
+      {
+        "id": "LOCK-TRY-DROP",
+        "file": "win32_io.rs",
+        "line": 1181,
+        "detail": "if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {"
+      },
+      {
+        "id": "LOCK-TRY-DROP",
+        "file": "win32_io.rs",
+        "line": 1207,
+        "detail": "if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {"
+      },
+      {
+        "id": "LOCK-TRY-DROP",
+        "file": "win32_io.rs",
+        "line": 1230,
+        "detail": "if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {"
+      }
+    ],
+    "habit_profiler_logger_append_calls": 4
+  },
+  "test_2_ipc_storm": {
+    "session_seconds": 60.0,
+    "v3_3_2_total_ipc_msgs": 876,
+    "v3_3_2_backflow_invokes": 576,
+    "v3_3_2_kb_per_sec": 27.57,
+    "v3_4_total_ipc_msgs": 600,
+    "v3_4_backflow_invokes": 0,
+    "v3_4_kb_per_sec": 6.74,
+    "bandwidth_reduction_pct": 75.56,
+    "naive_uncoalesced_hook_hz": 99.0
+  },
+  "test_3_provenance_100k_fuzz": {
+    "total_fuzzed_events": 100000,
+    "v3_3_2_synthetic_hid_key_leaks": 6647,
+    "v3_3_2_mouse_barrier_bypass_leaks": 16714,
+    "v3_4_key_leaks": 0,
+    "v3_4_mouse_leaks": 0,
+    "v3_4_verified_human_admitted": 26380,
+    "u32_49_7_day_wrap_dwell_ms": 85,
+    "u32_wrap_safe": true
+  },
+  "test_4_hook_starvation": {
+    "trials": 10000,
+    "v3_3_2_shared_fifo_p50_ms": 36.62,
+    "v3_3_2_shared_fifo_p99_ms": 100.89,
+    "v3_3_2_shared_fifo_p999_ms": 124.26,
+    "v3_3_2_exceeds_50ms_rate_pct": 32.24,
+    "v3_4_isolated_safety_p50_ms": 0.0349,
+    "v3_4_isolated_safety_p99_ms": 0.0787,
+    "v3_4_isolated_safety_p999_ms": 0.1017,
+    "v3_4_exceeds_1ms_rate_pct": 0.0
+  },
+  "test_5_ipc_openapi_parity": {
+    "ts_invoked_count": 40,
+    "lib_registered_count": 45,
+    "rust_defined_count": 45,
+    "openapi_operations_count": 8,
+    "ts_missing_in_rust": [],
+    "rust_unused_by_ts": [
+      "evaluate_cadence_guard",
+      "get_platform_capabilities",
+      "preview_mouse_trajectory",
+      "record_habit_calibration",
+      "trigger_human_override"
+    ],
+    "openapi_ops_missing_in_rust_ipc": [
+      "get_motor_policy_stats",
+      "promote_calibration_artifact"
+    ]
+  },
+  "test_6_ui_standby_coupling": {
+    "coupled_tsx_files": 2,
+    "details": [
+      {
+        "file": "desktop/src/App.tsx",
+        "hit_count": 3,
+        "hits": [
+          {
+            "line": 165,
+            "code": "const running = Boolean(snapshot?.active);"
+          },
+          {
+            "line": 682,
+            "code": "async function handleStartRunner() {"
+          },
+          {
+            "line": 1161,
+            "code": "onClick={() => void handleStartRunner()}"
+          }
+        ]
+      },
+      {
+        "file": "desktop/src/components/KeyboardReactor.tsx",
+        "hit_count": 1,
+        "hits": [
+          {
+            "line": 87,
+            "code": ": \"Standby\"}"
+          }
+        ]
+      }
+    ]
+  }
+}

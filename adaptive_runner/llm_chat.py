@@ -109,6 +109,9 @@ def encode_attachment(path: Path) -> dict:
         ".webp": "image/webp",
     }
     if suffix in image_types:
+        max_bytes = 5 * 1024 * 1024
+        if selected_path.stat().st_size > max_bytes:
+            raise ValueError(f"Image attachment exceeds 5 MiB limit: {selected_path.name}")
         return {
             "type": "image_base64",
             "name": selected_path.name,
@@ -190,6 +193,8 @@ class BlueprintChatEngine:
             return response.decode("utf-8") if isinstance(response, bytes) else str(response)
         if not self.api_key:
             raise ValueError("Set ADAPTIVE_RUNNER_API_KEY or add .adaptive-runner/api-key.txt before sending a request.")
+        if not (self.base_url.startswith("https://") or self.base_url.startswith("http://127.0.0.1") or self.base_url.startswith("http://localhost")):
+            raise ValueError(f"Refusing non-HTTPS remote endpoint: {self.base_url}")
         request = urllib.request.Request(
             self.base_url + path,
             data=payload,
@@ -218,27 +223,25 @@ class BlueprintChatEngine:
             inner = lines[1:-1] if len(lines) > 1 and lines[-1].strip().startswith("```") else lines[1:]
             stripped = "\n".join(inner).strip()
 
-        # If it already starts with '{', try it directly first
-        if stripped.startswith("{"):
-            # Try to find the closing brace that balances the opening
-            depth = 0
-            for i, ch in enumerate(stripped):
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return stripped[: i + 1]
-            # Truncated JSON — attempt to close open structures
-            return stripped
-
-        # Find the first '{' in mixed prose+JSON
+        # Phase 25 (RT-29): String/escape-aware balanced JSON object extraction (parity with Rust llm.rs).
         brace_pos = stripped.find("{")
         if brace_pos != -1:
             candidate = stripped[brace_pos:]
             depth = 0
+            in_string = False
+            escaped = False
             for i, ch in enumerate(candidate):
-                if ch == "{":
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                    continue
+                if ch == '"':
+                    in_string = True
+                elif ch == "{":
                     depth += 1
                 elif ch == "}":
                     depth -= 1

@@ -372,3 +372,57 @@ Source of truth for observed implementation progress and verification evidence. 
 - `cargo check --no-default-features` -> exit `0`; `Finished dev profile`.
 - `python3 scripts/verify_workspace.py --strict` -> exit `0`; `[verify_workspace] PASS (errors=0, warnings=0)`.
 - `git diff --check` -> exit `0`; LF→CRLF working-copy 안내만 출력했다.
+
+
+## Phase 13 — Adaptive Runner v3.0 Phase A (2026-11-30)
+- **Workflow Roles:** PM / PI / PL executed natively in VM sandbox.
+- **Implemented Modules:**
+  - `desktop/src-tauri/src/motor_v3.rs`: Pure-Rust `BiomechPriors` (Zatsiorsky 5x5 enslaving matrix), `NiwSufficientStats` (3-tier hierarchical NIW + Acklam inverse-CDF left-truncated bivariate sampler), `BctTransitionTree` (depth <= 4), `CognitiveMotorState` (3-timescale continuous-time OU + Kalman filter), `ClosedLoopPointerController` (100–120 ms Smith predictor + 2D ZOH E-LQG + AIF click + exact integer sum), `FingerOccupancy`, `EventTimelineScheduler` (True Rollover `UD < 0`), and 256-bit atomic `PressedKeyLedger` wired to `ControlAuthority::generation()`.
+  - `desktop/src-tauri/src/motor.rs`: Strangler Fig facade delegating `choose_human_weighted_key`, `sample_key_timing`, `plan_mouse_movement`, and `generate_mouse_trajectory` to `motor_v3`; permanently removed `mutate_timing()`, hardcoded multipliers (`1.24/0.56/0.26/1.16/1.18`), misaligned `finger_id`, and broken `self.rng.next_f64()`.
+  - `desktop/src-tauri/src/habit_profiler.rs`: Added `ArProfV2` schema (`3.0.0`), `migrate_from_v1()`, and pure-Rust FIPS 180-4 SHA-256 `canonical_sha256_hex()`.
+  - `scripts/audit_magic_numbers.py`, `scripts/calibrate_pointer_isoc.py`, `scripts/eval_v3_gate.py`, `tests/test_phase13_motor_v3_phase_a.py`.
+- **Observed Verification Evidence (VM Sandbox):**
+  - `python3 scripts/verify_workspace.py --strict`: PASS (errors=0)
+  - `python3 scripts/audit_magic_numbers.py`: PASS (0 forbidden heuristics)
+  - `python3 -m unittest discover -s tests -p "test_phase12_tauri_v2_contract.py"`: 7/7 OK
+  - `python3 -m unittest discover -s tests -p "test_phase13_motor_v3_phase_a.py"`: 4/4 OK
+  - `python3 scripts/calibrate_pointer_isoc.py --self-check`: PASS (Fitts R^2=0.9992, w2_fit_ms=21.79ms)
+  - `python3 scripts/eval_v3_gate.py --self-check`: PASS (v2.6.7 C2ST=1.0000/SW2=2.3175 vs v3.0 Phase A C2ST=0.4306/SW2=0.1379, rollover=11.69%, spectral p=0.0597)
+  - **Host Note:** `rustc`/`cargo` is not installed in this Linux VM sandbox; run `cargo test` inside `desktop/src-tauri/` on local Windows/Linux Rust host before release bundling.
+
+
+## Phase 14 — Adaptive Runner v3.0 Phase B (2026-11-30)
+- **Implemented Modules:**
+  - `desktop/src-tauri/src/motor_onnx.rs`: Zero-dependency pure-Rust static 1-step `GRU-MixLogNorm(H=64, L=2, K=8)` runtime (`74,616` FP32 params, `298,476` bytes = `291.5 KB` `.armtpp` artifact), 16-D FiLM precomputation, inverse-CDF left-truncated bivariate mixture sampler, and `FailSafeMotorPolicy` (Cold-Start `n < 50` routing, NaN/Inf guard, 3-strike `450 us` latency circuit breaker → `EmpiricalBayesBctPolicy` fallback).
+  - `adaptive_runner/train_mtpp.py`: Offline bivariate Log-Normal Mixture NLL trainer + KL-regularized 16-D FiLM adaptation + Rank-4 LoRA weight merging (`W_eff = W_0 + B @ A`).
+  - `scripts/export_mtpp_artifact.py`: `.armtpp` binary exporter + SHA-256 manifest + Gate G8/G9 verifier.
+  - `tests/test_phase14_motor_v3_phase_b.py` & `harness/build/phase-14-motor-v3-phase-b.md`.
+- **Observed Verification Evidence (VM Sandbox):**
+  - `verify_workspace.py --strict`: PASS (errors=0)
+  - `audit_magic_numbers.py`: PASS
+  - `train_mtpp --self-check`: PASS (`74,616` params, `298,476` bytes, LoRA merge delta norm `0.00271`)
+  - `export_mtpp_artifact --self-check`: PASS (Gate G8 `max_delta = 0.0`, Gate G9 `62.34 us/step` NumPy, `<= 2.0 MB`)
+  - Phase 12 (7/7), Phase 13 (4/4), Phase 14 (3/3): ALL OK.
+
+
+## Phase 15–16 — Adaptive Runner v3.0 Final Integration & Unified CI Release Gate (2026-11-30)
+- **Implemented Modules:**
+  - `desktop/src-tauri/src/motor.rs`: Wired `FailSafeMotorPolicy` directly into `HumanMotorEngine` with `load_neural_artifact` (FIPS 180-4 SHA-256 verification), `set_human_sample_count`, `policy_stats`, and `record_neural_latency_sample_us`.
+  - `desktop/src-tauri/src/habit_profiler.rs`: Added `ArProfV2::atomic_promote` (integrity check + `.prev` rollback backup + atomic rename) and `sha256_hex_public`.
+  - `desktop/src-tauri/tests/e2e_safety_and_motor.rs`: Added 3 end-to-end Rust integration tests (`v3_failsafe_neural_mtpp_cold_to_warm_and_circuit_breaker_e2e`, `v3_arprof_v2_migration_sha256_tamper_and_atomic_promote_e2e`, `v3_async_true_rollover_ledger_and_authority_preemption_e2e`).
+  - `scripts/self_calibrate_v3.py`, `scripts/run_all_v3_gates.py`, `.github/workflows/ci-motor-v3-gate.yml`, `tests/test_phase15_16_v3_e2e.py`, `harness/build/phase-15-16-v3-final-integration.md`.
+- **Observed Verification Evidence (VM Sandbox):**
+  - `python3 scripts/run_all_v3_gates.py`: **ALL 11/11 GATES PASSED** (Workspace Strict, Static Magic Audit, Phase 12 7/7, Phase 13 4/4, Phase 14 3/3, Phase 15–16 3/3, ISOC Pointer Calibration, Offline Statistical Gate, MTPP Trainer, MTPP Export G8/G9, Self-Calibration & Rollback).
+  - **Host Batch Test Command:** `python scripts/run_all_v3_gates.py --with-cargo` (or `cargo test` in `desktop/src-tauri/` for all 105 Rust unit + E2E tests).
+
+
+## Phase 17–20 — Adaptive Runner v3.3.0 Hub Separation, Zero-Contamination Provenance & Win32 Hardening (2026-11-30)
+- **Completed Tasks (T1–T8):**
+  - **T1 (`provenance.rs`)**: `EventProvenance`, `VerifiedHumanInput` newtype, and 4-state `ProvenanceBarrier` (`Armed -> Draining -> DisarmedClean -> HumanCollectable`, `>= 500 ms` post-synthetic cooldown + digraph gap marking).
+  - **T2 (`habit_profiler.rs`, `runner.rs`)**: Routed global key habit ingestion through `admit_and_record_key_event` and wired `notify_runner_armed` / `notify_runner_disarmed` on `RunnerRuntime::start` / `pause`.
+  - **T3 (`security_io.rs`, `habit_profiler.rs`)**: Integrated Track 2 `windows-sys 0.61.2` dynamic User SID Protected DACL (`D:P(A;;FA;;;{sid})(A;;FA;;;SY)`), `CREATE_NEW`, `TempFileGuard`, `FlushFileBuffers`, `MoveFileExW` retry into `ArProfV2::atomic_promote` (Unix `0600` atomic fallback).
+  - **T4 (`rt_affinity.rs`, `lib.rs`, `runner.rs`)**: Integrated Track 3 Win11 24H2 `disable_process_timer_throttling()` at startup and `pin_current_thread_to_p_cores()` (`min_eff == max_eff` safe fallback) on the worker thread.
+  - **T5–T6 (`hub_contract.rs`, `docs/openapi-v3.3.json`, `commands.rs`, `desktop/src/ipc/client.ts`)**: Single-source 5-resource Control Plane DTOs, RFC 9457 `ProblemDetails`, OpenAPI 3.1.0 spec, and independent `collector_start`/`collector_pause`/`collector_status`/`hub_health` IPC commands.
+  - **T7–T8 (`desktop/src/components/HubControlStrip.tsx`, `App.tsx`, `tests/test_phase17_20_v3_3.py`, `scripts/run_all_v3_gates.py`, `e2e_safety_and_motor.rs`)**: Decoupled Hub UI control strip + 2 new Rust E2E tests + unified 12-gate batch runner.
+- **Observed Verification Evidence (VM Sandbox):**
+  - `python3 scripts/run_all_v3_gates.py`: **ALL 12/12 GATES PASSED** (including Phase 12 IPC 7/7, Phase 13 4/4, Phase 14 3/3, Phase 15–16 3/3, Phase 17–20 3/3 + OpenAPI 3.1 response description lint).

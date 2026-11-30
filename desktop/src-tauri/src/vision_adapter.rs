@@ -10,6 +10,18 @@ use uuid::Uuid;
 
 pub const DEFAULT_WATCHER_BASE_URL: &str = "http://127.0.0.1:8000";
 pub const DEFAULT_VISION_BASE_URL: &str = DEFAULT_WATCHER_BASE_URL;
+pub const MAX_VISION_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+static SHARED_PROBE_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
 
 #[derive(Debug, Error)]
 pub enum GateAdapterError {
@@ -161,13 +173,19 @@ impl HttpWatcherGateAdapter {
     where
         F: Fn(&PredictResponse) -> GateDecision + Send + Sync + 'static,
     {
+        let normalized_url = base_url.into().trim_end_matches('/').to_string();
+        if !is_loopback_http_url(&normalized_url) {
+            return Err(GateAdapterError::InvalidPayload(format!(
+                "watcher base_url must target loopback (127.0.0.1/localhost), got: {normalized_url}"
+            )));
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .build()
             .map_err(|e| GateAdapterError::Unreachable(e.to_string()))?;
         Ok(Self {
             id: id.into(),
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url: normalized_url,
             client,
             options,
             fail_closed_on_error: true,
@@ -229,9 +247,24 @@ impl HttpWatcherGateAdapter {
                 detail: resp.text().unwrap_or_default(),
             });
         }
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| GateAdapterError::InvalidPayload(e.to_string()))
+        if let Some(len) = resp.content_length() {
+            if (len as usize) > MAX_VISION_FRAME_BYTES {
+                return Err(GateAdapterError::InvalidPayload(format!(
+                    "frame exceeds {MAX_VISION_FRAME_BYTES} byte cap"
+                )));
+            }
+        }
+        use std::io::Read;
+        let mut buf = Vec::new();
+        resp.take((MAX_VISION_FRAME_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| GateAdapterError::InvalidPayload(e.to_string()))?;
+        if buf.len() > MAX_VISION_FRAME_BYTES {
+            return Err(GateAdapterError::InvalidPayload(format!(
+                "frame exceeds {MAX_VISION_FRAME_BYTES} byte cap"
+            )));
+        }
+        Ok(buf)
     }
 
     pub fn predict_frame(&self, jpeg_bytes: &[u8]) -> Result<PredictResponse, GateAdapterError> {
@@ -258,17 +291,27 @@ impl HttpWatcherGateAdapter {
     }
 
     pub fn probe_localhost_online(timeout: Duration) -> bool {
-        Self::new(
-            "myoi_probe",
-            DEFAULT_WATCHER_BASE_URL,
-            timeout,
-            PredictOptions::default(),
-            |_| GateDecision::Allow,
-        )
-        .ok()
-        .and_then(|adapter| adapter.probe_status().ok())
-        .map(|s| s.status.eq_ignore_ascii_case("online"))
-        .unwrap_or(false)
+        // Fast TCP pre-check avoids spawning a reqwest/tokio blocking runtime when port 8000 is closed.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8000));
+        let tcp_timeout = timeout.min(Duration::from_millis(25));
+        if std::net::TcpStream::connect_timeout(&addr, tcp_timeout).is_err() {
+            return false;
+        }
+        let client = SHARED_PROBE_CLIENT.get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_millis(250))
+                .build()
+                .unwrap_or_else(|_| reqwest::blocking::Client::new())
+        });
+        client
+            .get(format!("{DEFAULT_WATCHER_BASE_URL}/api/status"))
+            .timeout(timeout)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.json::<VisionServerStatus>().ok())
+            .map(|s| s.status.eq_ignore_ascii_case("online"))
+            .unwrap_or(false)
     }
 }
 

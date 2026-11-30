@@ -1,0 +1,28 @@
+name: Adaptive Runner v3.0 Motor & Safety CI Gate
+
+on:
+  push:
+    branches: [main, "phase-*"]
+  pull_request:
+
+jobs:
+  python-and-offline-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install numerical dependencies
+        run: python -m pip install --upgrade pip numpy scipy
+      - name: Run unified v3.0 Python & offline statistical gates
+        run: python scripts/run_all_v3_gates.py
+
+  rust-core-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit & E2E safety/motor tests
+        working-directory: desktop/src-tauri
+        run: cargo test
