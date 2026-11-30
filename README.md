@@ -92,7 +92,8 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
-| 2026-11-30 | `44f1e63` | `feat(K-08,K-09)` | lift atomic emergency shutdown to platform-neutral path and add OS parity tests |
+| 2026-11-30 | `0590127` | `feat(K-15)` | add automated Windows GitHub Release workflow (Stable/RC + SHA256) and codify policies in AGENTS.md |
+| 2026-11-30 | `9ec74f5` | `feat(K-08,K-09)` | lift atomic emergency shutdown to platform-neutral path and add OS parity tests |
 | 2026-11-30 | `615c155` | `fix(K-07)` | eliminate all 7 Linux cross-platform Rust compiler warnings |
 | 2026-11-30 | `1765cab` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
 | 2026-11-30 | `95e4c60` | `chore(vm)` | add SESSION_HANDOFF.md and reproducible Linux VM bootstrap script |
