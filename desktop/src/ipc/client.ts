@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface InputCondition {
@@ -83,6 +83,9 @@ export interface ProjectMeta {
   order: number;
 }
 
+export type AssistantModel = "gpt-6-luna" | "gemini-3-8-flash" | "deepseek-v4-1-flash-1017";
+export type KeySource = "none" | "env" | "keyring" | "workspace_file" | "memory";
+
 export interface ProjectSettings {
   target_mode: "virtual" | "windows";
   target_window: string;
@@ -99,13 +102,39 @@ export interface Project {
   meta: ProjectMeta;
   keymap_data: KeymapConfig;
   graph_data: Record<string, unknown>;
-  chat_history: Record<string, unknown>[];
-  settings?: ProjectSettings;
-  context_memory?: ProjectContextMemory;
+  chat_history: ChatEntry[];
+  settings: ProjectSettings;
+  context_memory: ProjectContextMemory;
 }
 
+export interface PortableProjectBundle {
+  meta: {
+    title: string;
+    order: number;
+  };
+  keymap_data: KeymapConfig;
+  graph_data: Record<string, unknown>;
+  chat_history: ChatEntry[];
+  settings: ProjectSettings;
+  context_memory: ProjectContextMemory;
+}
+
+export type AdapterId =
+  | "visual_observer"
+  | "sensor_hook"
+  | "controller_adapter"
+  | "hardware_hid"
+  | "cadence_monitor";
+
+export type AuthorityStateLabel =
+  | "disarmed"
+  | "armed"
+  | "human_takeover"
+  | "handoff_cooldown"
+  | "shutdown";
+
 export interface AdapterStatusItem {
-  id: string;
+  id: AdapterId;
   label: string;
   detail: string;
   connected: boolean;
@@ -117,11 +146,55 @@ export interface HidSerialPortItem {
   product_id: number;
 }
 
-export interface QueuedInputItem {
+export interface PlannedKeyEvent {
   id: string;
   key: string;
   dwell_ms: number;
+  flight_ms: number;
+  rollover_ms: number;
   offset_seconds: number;
+}
+
+export type QueuedInputItem = PlannedKeyEvent;
+
+export interface PointerStep {
+  dx: number;
+  dy: number;
+  dt_ms: number;
+}
+
+export interface IntegrityTelemetry {
+  intervals: number[];
+  actions: string[];
+  feeder_statuses: string[];
+  lock_jitter: number[];
+  step_jitter: number[];
+  model_values: number[];
+  dwells_ms?: number[];
+  key_distances?: number[];
+}
+
+export interface IntegrityReport {
+  periodic_collapse: boolean;
+  fixed_035_artifact: false | true;
+  fixed_interval_fraction: number;
+  action_entropy: number;
+  entropy_collapse: boolean;
+  missing_stale_rate: number;
+  max_lock_step_jitter: number;
+  model_divergence: boolean;
+  trip: boolean;
+  reasons: string[];
+}
+
+export interface NeuralPolicyManifest {
+  architecture: string;
+  param_count: number;
+  precision: string;
+  artifact_sha256: string;
+  min_samples_required: number;
+  user_film_embedding: number[];
+  lora_merged: boolean;
 }
 
 export interface WindowTarget {
@@ -141,7 +214,7 @@ export interface ExecutedKeyEvent {
 }
 
 export interface RuntimeSnapshot {
-  authority_state: string;
+  authority_state: AuthorityStateLabel;
   active: boolean;
   waiting_for_focus: boolean;
   status_detail: string;
@@ -152,8 +225,8 @@ export interface RuntimeSnapshot {
   target_window: string;
   target_confirmed: boolean;
   recent_events: ExecutedKeyEvent[];
-  auto_pause_on_human_input?: boolean;
-  state_seq?: number;
+  auto_pause_on_human_input: boolean;
+  state_seq: number;
 }
 
 export interface AssistantProposal {
@@ -172,15 +245,142 @@ export interface AssistantProposal {
   model_used: string;
 }
 
+export type ProposalResolution = "applied" | "cancelled";
+
+export interface StoredAssistantProposal extends AssistantProposal {
+  resolved?: ProposalResolution;
+}
+
+export interface ChatEntry {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  proposal?: StoredAssistantProposal;
+}
+
 export interface AssistantStatus {
   has_api_key: boolean;
-  key_source: string;
+  key_source: KeySource;
   selected_model: string;
   available_models: string[];
 }
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export interface ProblemDetails {
+  type: string;
+  title: string;
+  status: number;
+  detail?: string | null;
+  instance?: string | null;
+}
+
+function readViteEnv(name: string): string {
+  const meta = import.meta as unknown as { env?: Record<string, unknown> };
+  const raw = meta.env?.[name];
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function useOfflineDemoFallback(): boolean {
+  return !isTauriRuntime() && readViteEnv("VITE_OFFLINE_FALLBACK") === "true";
+}
+
+function resolveHttpBridgeBaseUrl(): string {
+  const configured = readViteEnv("VITE_BACKEND_HTTP_URL");
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  if (typeof window !== "undefined" && window.location.protocol === "file:") {
+    return "http://127.0.0.1:18420";
+  }
+  return "";
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<T>(cmd, args);
+  }
+  const base = resolveHttpBridgeBaseUrl();
+  const url = `${base}/api/ipc/${cmd}`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(args ?? {}),
+    });
+  } catch (err) {
+    throw new Error(`백엔드 서버(${base || "127.0.0.1:18420"})에 연결할 수 없습니다: ${String(err)}`);
+  }
+  if (!response.ok) {
+    const rawText = await response.text();
+    try {
+      const problem = JSON.parse(rawText) as Partial<ProblemDetails>;
+      const msg = problem.detail || problem.title;
+      if (msg) {
+        throw new Error(msg);
+      }
+    } catch (parseErr) {
+      if (parseErr instanceof Error && parseErr.name !== "SyntaxError") {
+        throw parseErr;
+      }
+    }
+    throw new Error(rawText || `HTTP ${response.status} (${cmd})`);
+  }
+  return (await response.json()) as T;
+}
+
+type SseListener = (payload: unknown) => void;
+const sseTopicListeners = new Map<string, Set<SseListener>>();
+let sharedEventSource: EventSource | null = null;
+
+function ensureSharedSse(): void {
+  if (sharedEventSource || typeof EventSource === "undefined") {
+    return;
+  }
+  const base = resolveHttpBridgeBaseUrl();
+  const es = new EventSource(`${base}/api/events`);
+  for (const topic of ["runner://tick", "runner://state", "collector://state"]) {
+    es.addEventListener(topic, (ev: MessageEvent) => {
+      const handlers = sseTopicListeners.get(topic);
+      if (!handlers || handlers.size === 0) return;
+      try {
+        const parsed = JSON.parse(String(ev.data)) as unknown;
+        for (const fn of handlers) {
+          fn(parsed);
+        }
+      } catch {
+        // ignore malformed SSE frame
+      }
+    });
+  }
+  sharedEventSource = es;
+}
+
+function subscribeSseTopic<T>(topic: string, callback: (payload: T) => void): () => void {
+  ensureSharedSse();
+  let bucket = sseTopicListeners.get(topic);
+  if (!bucket) {
+    bucket = new Set();
+    sseTopicListeners.set(topic, bucket);
+  }
+  const wrapped: SseListener = (payload) => callback(payload as T);
+  bucket.add(wrapped);
+  return () => {
+    const setRef = sseTopicListeners.get(topic);
+    if (setRef) {
+      setRef.delete(wrapped);
+      if (setRef.size === 0) {
+        sseTopicListeners.delete(topic);
+      }
+    }
+    if (sseTopicListeners.size === 0 && sharedEventSource) {
+      sharedEventSource.close();
+      sharedEventSource = null;
+    }
+  };
 }
 
 const FALLBACK_PROJECTS: Project[] = [
@@ -213,6 +413,11 @@ const FALLBACK_PROJECTS: Project[] = [
       target_window: "Sandbox (Virtual)",
       assistant_model: "gpt-6-luna",
     },
+    context_memory: {
+      rolling_summary: "",
+      summarized_turn_count: 0,
+      domain_notes: [],
+    },
   },
 ];
 
@@ -221,8 +426,15 @@ let fallbackActive = false;
 let fallbackTargetMode: "virtual" | "windows" = "virtual";
 let fallbackTargetTitle = "Sandbox (Virtual)";
 let fallbackTargetConfirmed = false;
+let fallbackAutoPauseOnHuman = false;
+let fallbackStateSeq = 0;
 let fallbackApiKeySet = false;
 let fallbackModel = "gpt-6-luna";
+
+function nextFallbackSeq(): number {
+  fallbackStateSeq += 1;
+  return fallbackStateSeq;
+}
 
 function buildFallbackSnapshot(): RuntimeSnapshot {
   return {
@@ -237,23 +449,25 @@ function buildFallbackSnapshot(): RuntimeSnapshot {
     target_window: fallbackTargetTitle,
     target_confirmed: fallbackTargetConfirmed,
     recent_events: [],
+    auto_pause_on_human_input: fallbackAutoPauseOnHuman,
+    state_seq: nextFallbackSeq(),
   };
 }
 
 export async function listProjects(): Promise<Project[]> {
-  if (!isTauriRuntime()) return [...FALLBACK_PROJECTS];
+  if (useOfflineDemoFallback()) return [...FALLBACK_PROJECTS];
   return invoke<Project[]>("list_projects");
 }
 
 export async function getActiveProject(): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return FALLBACK_PROJECTS.find((p) => p.meta.project_id === fallbackActiveId) ?? FALLBACK_PROJECTS[0];
   }
   return invoke<Project>("get_active_project");
 }
 
 export async function createProject(title: string): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const project: Project = {
       meta: { project_id: `local-${Date.now()}`, title, order: FALLBACK_PROJECTS.length },
       keymap_data: { ...FALLBACK_PROJECTS[0].keymap_data, input_rules: [] },
@@ -264,6 +478,11 @@ export async function createProject(title: string): Promise<Project> {
         target_window: "Sandbox (Virtual)",
         assistant_model: fallbackModel,
       },
+      context_memory: {
+        rolling_summary: "",
+        summarized_turn_count: 0,
+        domain_notes: [],
+      },
     };
     FALLBACK_PROJECTS.push(project);
     fallbackActiveId = project.meta.project_id;
@@ -273,7 +492,7 @@ export async function createProject(title: string): Promise<Project> {
 }
 
 export async function setActiveProject(projectId: string): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackActiveId = projectId;
     return FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
   }
@@ -281,7 +500,7 @@ export async function setActiveProject(projectId: string): Promise<Project> {
 }
 
 export async function renameProject(projectId: string, title: string): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const target = FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId);
     if (!target || !title.trim()) throw new Error("유효하지 않은 프로젝트 이름입니다.");
     target.meta.title = title.trim();
@@ -291,7 +510,7 @@ export async function renameProject(projectId: string, title: string): Promise<P
 }
 
 export async function deleteProject(projectId: string): Promise<Project[]> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     if (FALLBACK_PROJECTS.length <= 1) throw new Error("마지막 프로젝트는 삭제할 수 없습니다.");
     const idx = FALLBACK_PROJECTS.findIndex((p) => p.meta.project_id === projectId);
     if (idx !== -1) FALLBACK_PROJECTS.splice(idx, 1);
@@ -302,7 +521,7 @@ export async function deleteProject(projectId: string): Promise<Project[]> {
 }
 
 export async function saveProjectRules(projectId: string, rules: InputRule[]): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const target = FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
     target.keymap_data = { ...target.keymap_data, input_rules: rules };
     return { ...target };
@@ -312,9 +531,9 @@ export async function saveProjectRules(projectId: string, rules: InputRule[]): P
 
 export async function saveProjectChat(
   projectId: string,
-  chatHistory: Record<string, unknown>[]
+  chatHistory: ChatEntry[]
 ): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const target = FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
     target.chat_history = [...chatHistory];
     return { ...target };
@@ -327,15 +546,17 @@ export async function saveProject(params: {
   title?: string;
   rules?: InputRule[];
   keymapData?: KeymapConfig;
-  chatHistory?: Record<string, unknown>[];
+  graphData?: Record<string, unknown>;
+  chatHistory?: ChatEntry[];
   settings?: ProjectSettings;
 }): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const target =
       FALLBACK_PROJECTS.find((p) => p.meta.project_id === params.projectId) ?? FALLBACK_PROJECTS[0];
     if (params.title) target.meta.title = params.title;
     if (params.keymapData) target.keymap_data = { ...params.keymapData };
     if (params.rules) target.keymap_data = { ...target.keymap_data, input_rules: params.rules };
+    if (params.graphData) target.graph_data = { ...params.graphData };
     if (params.chatHistory) target.chat_history = [...params.chatHistory];
     if (params.settings) target.settings = { ...params.settings };
     return { ...target };
@@ -345,33 +566,44 @@ export async function saveProject(params: {
     title: params.title,
     rules: params.rules,
     keymapData: params.keymapData,
+    graphData: params.graphData,
     chatHistory: params.chatHistory,
     settings: params.settings,
   });
 }
 
 export async function exportProjectJson(projectId: string): Promise<string> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const target = FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
-    return JSON.stringify(target, null, 2);
+    const bundle: PortableProjectBundle = {
+      meta: { title: target.meta.title, order: target.meta.order },
+      keymap_data: target.keymap_data,
+      graph_data: target.graph_data,
+      chat_history: target.chat_history,
+      settings: target.settings,
+      context_memory: target.context_memory,
+    };
+    return `${JSON.stringify(bundle, null, 2)}\n`;
   }
   return invoke<string>("export_project_json", { projectId });
 }
 
 export async function importProjectJson(rawJson: string): Promise<Project> {
-  if (!isTauriRuntime()) {
-    const parsed = JSON.parse(rawJson) as Partial<Project>;
+  if (useOfflineDemoFallback()) {
+    const parsed = JSON.parse(rawJson) as Partial<PortableProjectBundle>;
     const created = await createProject(parsed.meta?.title || "가져온 프로젝트");
     if (parsed.keymap_data) created.keymap_data = parsed.keymap_data;
+    if (parsed.graph_data) created.graph_data = parsed.graph_data;
     if (parsed.chat_history) created.chat_history = parsed.chat_history;
     if (parsed.settings) created.settings = parsed.settings;
+    if (parsed.context_memory) created.context_memory = parsed.context_memory;
     return created;
   }
   return invoke<Project>("import_project_json", { rawJson });
 }
 
 export async function enumerateWindows(): Promise<WindowTarget[]> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return [{ title: "Sandbox (Virtual)", is_virtual: true }];
   }
   return invoke<WindowTarget[]>("enumerate_windows");
@@ -382,7 +614,7 @@ export async function configureTarget(
   title: string,
   confirmed: boolean
 ): Promise<RuntimeSnapshot> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackTargetMode = mode;
     fallbackTargetTitle = title;
     fallbackTargetConfirmed = confirmed;
@@ -392,7 +624,7 @@ export async function configureTarget(
 }
 
 export async function startRunner(): Promise<RuntimeSnapshot> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackActive = true;
     return buildFallbackSnapshot();
   }
@@ -400,22 +632,50 @@ export async function startRunner(): Promise<RuntimeSnapshot> {
 }
 
 export async function pauseRunner(): Promise<RuntimeSnapshot> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackActive = false;
     return buildFallbackSnapshot();
   }
   return invoke<RuntimeSnapshot>("pause_runner");
 }
 
+export async function triggerHumanOverride(): Promise<RuntimeSnapshot> {
+  if (useOfflineDemoFallback()) {
+    fallbackActive = false;
+    return { ...buildFallbackSnapshot(), authority_state: "human_takeover" };
+  }
+  return invoke<RuntimeSnapshot>("trigger_human_override");
+}
+
+export async function evaluateCadenceGuard(
+  telemetry: IntegrityTelemetry
+): Promise<IntegrityReport> {
+  if (useOfflineDemoFallback()) {
+    return {
+      periodic_collapse: false,
+      fixed_035_artifact: false,
+      fixed_interval_fraction: 0,
+      action_entropy: 1.2,
+      entropy_collapse: false,
+      missing_stale_rate: 0,
+      max_lock_step_jitter: 0,
+      model_divergence: false,
+      trip: false,
+      reasons: [],
+    };
+  }
+  return invoke<IntegrityReport>("evaluate_cadence_guard", { telemetry });
+}
+
 export async function getRuntimeSnapshot(): Promise<RuntimeSnapshot> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return buildFallbackSnapshot();
   }
   return invoke<RuntimeSnapshot>("get_runtime_snapshot");
 }
 
 export async function getAdapterStatus(): Promise<AdapterStatusItem[]> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return [
       { id: "visual_observer", label: "Visual Observer", detail: "Active · Focus & Bounds", connected: true },
       { id: "sensor_hook", label: "Sensor Hook", detail: "Connected · Global Hotkeys & Input", connected: true },
@@ -433,31 +693,70 @@ export async function getAdapterStatus(): Promise<AdapterStatusItem[]> {
 }
 
 export async function getHidSerialPorts(): Promise<HidSerialPortItem[]> {
-  if (!isTauriRuntime()) return [];
+  if (useOfflineDemoFallback()) return [];
   return invoke<HidSerialPortItem[]>("get_hid_serial_ports");
 }
 
 export async function connectHidAdapter(portName: string): Promise<string> {
-  if (!isTauriRuntime()) throw new Error("USB HID connection is available in the desktop runtime");
+  if (useOfflineDemoFallback()) throw new Error("USB HID connection is available in the desktop runtime");
   return invoke<string>("connect_hid_adapter", { portName });
 }
 
 export async function disconnectHidAdapter(): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (useOfflineDemoFallback()) return;
   return invoke<void>("disconnect_hid_adapter");
 }
 
-export async function previewInputQueue(projectId: string): Promise<QueuedInputItem[]> {
-  if (!isTauriRuntime()) {
+export async function previewInputQueue(projectId: string): Promise<PlannedKeyEvent[]> {
+  if (useOfflineDemoFallback()) {
     const project = FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
-    return project.keymap_data.input_rules.slice(0, 5).map((r, i) => ({
-      id: `q-${i}`,
-      key: r.keys[0] ?? "d",
+    const keys: string[] = [
+      ...project.keymap_data.input_rules.flatMap((r) => r.keys),
+      ...(project.keymap_data.behavior_rules ?? []).flatMap((br) =>
+        (br.effects ?? []).flatMap((eff) =>
+          eff.kind === "dispatch_keys" || eff.kind === "dispatch_random_key" ? eff.keys : []
+        )
+      ),
+    ];
+    if (keys.length === 0) return [];
+    return Array.from({ length: 5 }, (_, i) => ({
+      id: `plan-${i}`,
+      key: keys[i % keys.length] ?? "d",
       dwell_ms: 58,
+      flight_ms: 340,
+      rollover_ms: 0,
       offset_seconds: Number((i * 0.42).toFixed(2)),
     }));
   }
-  return invoke<QueuedInputItem[]>("preview_input_queue", { projectId });
+  return invoke<PlannedKeyEvent[]>("preview_input_queue", { projectId });
+}
+
+export async function recordHabitCalibration(
+  samples: KeystrokeSample[]
+): Promise<HabitCalibration> {
+  if (useOfflineDemoFallback()) {
+    if (samples.length < 4) {
+      throw new Error("습관 캘리브레이션에는 최소 4개 이상의 키 입력 표본이 필요합니다.");
+    }
+    fallbackKbSamples = samples.length;
+    return buildFallbackProfilerStatus().keyboard_calibration;
+  }
+  return invoke<HabitCalibration>("record_habit_calibration", { samples });
+}
+
+export async function previewMouseTrajectory(
+  targetDx: number,
+  targetDy: number,
+  durationMs: number
+): Promise<PointerStep[]> {
+  if (useOfflineDemoFallback()) {
+    return [{ dx: targetDx, dy: targetDy, dt_ms: Math.max(16, durationMs) }];
+  }
+  return invoke<PointerStep[]>("preview_mouse_trajectory", {
+    targetDx,
+    targetDy,
+    durationMs,
+  });
 }
 
 export async function proposeRulesFromChat(
@@ -465,7 +764,7 @@ export async function proposeRulesFromChat(
   prompt: string,
   model?: string
 ): Promise<AssistantProposal> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const secMatch = prompt.match(/(\d+(?:\.\d+)?)\s*초/);
     const keyMatch = prompt.match(/\b([a-zA-Z]|UP|LEFT|RIGHT|SPACE)\b/i);
     const key = keyMatch ? keyMatch[1] : "d";
@@ -484,7 +783,7 @@ export async function applyAssistantProposal(
   projectId: string,
   proposal: AssistantProposal
 ): Promise<Project> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     const target =
       FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
     const removeKeys = new Set((proposal.remove_rule_keys ?? []).map((k) => k.toUpperCase()));
@@ -493,7 +792,9 @@ export async function applyAssistantProposal(
     );
     for (const rule of proposal.proposed_rules ?? []) {
       const idx = nextRules.findIndex(
-        (r) => JSON.stringify(r.keys) === JSON.stringify(rule.keys)
+        (r) =>
+          JSON.stringify(r.keys) === JSON.stringify(rule.keys) &&
+          JSON.stringify(r.conditions ?? []) === JSON.stringify(rule.conditions ?? [])
       );
       if (idx >= 0) nextRules[idx] = rule;
       else nextRules.push(rule);
@@ -536,7 +837,7 @@ export async function applyAssistantProposal(
 }
 
 export async function setAssistantApiKey(apiKey: string): Promise<AssistantStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackApiKeySet = apiKey.trim().length > 0;
     return getAssistantStatus();
   }
@@ -544,14 +845,14 @@ export async function setAssistantApiKey(apiKey: string): Promise<AssistantStatu
 }
 
 export async function hasAssistantApiKey(): Promise<boolean> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return fallbackApiKeySet;
   }
   return invoke<boolean>("has_assistant_api_key");
 }
 
 export async function getAssistantStatus(): Promise<AssistantStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       has_api_key: fallbackApiKeySet,
       key_source: fallbackApiKeySet ? "memory" : "none",
@@ -563,7 +864,7 @@ export async function getAssistantStatus(): Promise<AssistantStatus> {
 }
 
 export async function setAssistantModel(model: string): Promise<AssistantStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackModel = model;
     return getAssistantStatus();
   }
@@ -574,8 +875,14 @@ export async function subscribeRunnerEvents(
   onTick: (ev: ExecutedKeyEvent) => void,
   onState: (snap: RuntimeSnapshot) => void
 ): Promise<() => void> {
+  if (useOfflineDemoFallback()) return () => {};
   if (!isTauriRuntime()) {
-    return () => {};
+    const unsubTick = subscribeSseTopic<ExecutedKeyEvent>("runner://tick", onTick);
+    const unsubState = subscribeSseTopic<RuntimeSnapshot>("runner://state", onState);
+    return () => {
+      unsubTick();
+      unsubState();
+    };
   }
   const unlisteners: UnlistenFn[] = [];
   unlisteners.push(
@@ -593,6 +900,91 @@ export async function subscribeRunnerEvents(
       unlisten();
     }
   };
+}
+
+const DOM_CODE_TO_CANONICAL: Record<string, string> = {
+  ArrowUp: "UP",
+  ArrowDown: "DOWN",
+  ArrowLeft: "LEFT",
+  ArrowRight: "RIGHT",
+  ShiftLeft: "LSHIFT",
+  ShiftRight: "RSHIFT",
+  ControlLeft: "LCTRL",
+  ControlRight: "RCTRL",
+  AltLeft: "LALT",
+  AltRight: "RALT",
+  MetaLeft: "LWIN",
+  MetaRight: "RWIN",
+  ContextMenu: "MENU",
+  Space: "SPACE",
+  Enter: "ENTER",
+  Escape: "ESC",
+  Tab: "TAB",
+  Backspace: "BACKSPACE",
+  Delete: "DELETE",
+  Insert: "INSERT",
+  Home: "HOME",
+  End: "END",
+  PageUp: "PAGE_UP",
+  PageDown: "PAGE_DOWN",
+  CapsLock: "CAPS_LOCK",
+  Pause: "PAUSE",
+  PrintScreen: "PRINT_SCREEN",
+  ScrollLock: "SCROLL_LOCK",
+  NumLock: "NUM_LOCK",
+  KanaMode: "HANGUL",
+  HangulMode: "HANGUL",
+  Lang1: "HANGUL",
+  HanjaMode: "HANJA",
+  Lang2: "HANJA",
+  Backquote: "GRAVE",
+  Minus: "MINUS",
+  Equal: "EQUAL",
+  BracketLeft: "LBRACKET",
+  BracketRight: "RBRACKET",
+  Backslash: "BACKSLASH",
+  Semicolon: "SEMICOLON",
+  Quote: "APOSTROPHE",
+  Comma: "COMMA",
+  Period: "PERIOD",
+  Slash: "SLASH",
+  Numpad0: "NUMPAD0",
+  Numpad1: "NUMPAD1",
+  Numpad2: "NUMPAD2",
+  Numpad3: "NUMPAD3",
+  Numpad4: "NUMPAD4",
+  Numpad5: "NUMPAD5",
+  Numpad6: "NUMPAD6",
+  Numpad7: "NUMPAD7",
+  Numpad8: "NUMPAD8",
+  Numpad9: "NUMPAD9",
+  NumpadEnter: "NUMPAD_ENTER",
+  NumpadAdd: "NUMPAD_ADD",
+  NumpadSubtract: "NUMPAD_SUB",
+  NumpadMultiply: "NUMPAD_MUL",
+  NumpadDivide: "NUMPAD_DIV",
+  NumpadDecimal: "NUMPAD_DEC",
+};
+
+export function toCanonicalKeyName(input: { code?: string; key?: string }): string | null {
+  const code = (input.code ?? "").trim();
+  if (code && code in DOM_CODE_TO_CANONICAL) {
+    return DOM_CODE_TO_CANONICAL[code];
+  }
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3).toLowerCase();
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return code.slice(5);
+  }
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    return code;
+  }
+  const key = input.key ?? "";
+  if (key === " ") return "SPACE";
+  if (/^[a-zA-Z]$/.test(key)) return key.toLowerCase();
+  if (/^[0-9]$/.test(key)) return key;
+  return null;
 }
 
 export interface KeystrokeSample {
@@ -669,8 +1061,8 @@ export interface ArlogStats {
   record_count: number;
   skipped_corrupt_lines: number;
   enabled: boolean;
-  dropped_events?: number;
-  rotated_archive_count?: number;
+  dropped_events: number;
+  rotated_archive_count: number;
 }
 
 export interface CadenceSeriesSnapshot {
@@ -723,12 +1115,12 @@ function buildFallbackProfilerStatus(): HabitProfilerStatus {
 }
 
 export async function getProfilerStatus(): Promise<HabitProfilerStatus> {
-  if (!isTauriRuntime()) return buildFallbackProfilerStatus();
+  if (useOfflineDemoFallback()) return buildFallbackProfilerStatus();
   return invoke<HabitProfilerStatus>("get_profiler_status");
 }
 
 export async function setProfilerEnabled(enabled: boolean): Promise<HabitProfilerStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackProfilerEnabled = enabled;
     return buildFallbackProfilerStatus();
   }
@@ -736,7 +1128,7 @@ export async function setProfilerEnabled(enabled: boolean): Promise<HabitProfile
 }
 
 export async function setTelemetryLoggingEnabled(enabled: boolean): Promise<HabitProfilerStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackLoggingEnabled = enabled;
     return buildFallbackProfilerStatus();
   }
@@ -744,7 +1136,7 @@ export async function setTelemetryLoggingEnabled(enabled: boolean): Promise<Habi
 }
 
 export async function ingestHabitKeySample(sample: KeystrokeSample): Promise<HabitProfilerStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     if (fallbackProfilerEnabled) fallbackKbSamples += 1;
     return buildFallbackProfilerStatus();
   }
@@ -754,7 +1146,7 @@ export async function ingestHabitKeySample(sample: KeystrokeSample): Promise<Hab
 export async function ingestHabitMouseSample(
   sample: MouseTrajectorySample
 ): Promise<HabitProfilerStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     if (fallbackProfilerEnabled) fallbackMouseSamples += 1;
     return buildFallbackProfilerStatus();
   }
@@ -762,7 +1154,7 @@ export async function ingestHabitMouseSample(
 }
 
 export async function resetHabitProfiler(): Promise<HabitProfilerStatus> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackKbSamples = 0;
     fallbackMouseSamples = 0;
     return buildFallbackProfilerStatus();
@@ -771,7 +1163,7 @@ export async function resetHabitProfiler(): Promise<HabitProfilerStatus> {
 }
 
 export async function getCadenceSeries(limit = 120): Promise<CadenceSeriesSnapshot> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       thresholds: {
         robotic_risk_max: 0.7,
@@ -785,6 +1177,8 @@ export async function getCadenceSeries(limit = 120): Promise<CadenceSeriesSnapsh
         record_count: fallbackKbSamples + fallbackMouseSamples,
         skipped_corrupt_lines: 0,
         enabled: fallbackLoggingEnabled,
+        dropped_events: 0,
+        rotated_archive_count: 0,
       },
     };
   }
@@ -792,13 +1186,14 @@ export async function getCadenceSeries(limit = 120): Promise<CadenceSeriesSnapsh
 }
 
 export async function minimizeToTray(): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (useOfflineDemoFallback()) return;
   return invoke<void>("minimize_to_tray");
 }
 
 export async function setAutoPauseOnHumanInput(enabled: boolean): Promise<RuntimeSnapshot> {
-  if (!isTauriRuntime()) {
-    return { ...buildFallbackSnapshot(), auto_pause_on_human_input: enabled };
+  if (useOfflineDemoFallback()) {
+    fallbackAutoPauseOnHuman = enabled;
+    return buildFallbackSnapshot();
   }
   return invoke<RuntimeSnapshot>("set_auto_pause_on_human_input", { enabled });
 }
@@ -830,14 +1225,14 @@ export interface PlatformCapabilities {
 
 export interface CollectorStatusResponse {
   enabled: boolean;
-  state: string;
+  state: ProfilerCollectionState;
   gate_state: "armed" | "draining" | "disarmed_clean" | "human_collectable";
   keyboard_samples: number;
   mouse_samples: number;
   convergence_progress: number;
   provenance_stats: ProvenanceStats;
-  rotated_archive_count?: number;
-  state_seq?: number;
+  rotated_archive_count: number;
+  state_seq: number;
 }
 
 export interface HubHealthResponse {
@@ -846,11 +1241,11 @@ export interface HubHealthResponse {
   collector_enabled: boolean;
   motor_stats: PolicyObservabilityStats;
   modules: Array<{ name: string; status: string; independent_lifecycle: boolean }>;
-  state_seq?: number;
+  state_seq: number;
 }
 
 export async function collectorStart(): Promise<CollectorStatusResponse> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackProfilerEnabled = true;
     return collectorStatus();
   }
@@ -858,7 +1253,7 @@ export async function collectorStart(): Promise<CollectorStatusResponse> {
 }
 
 export async function collectorPause(): Promise<CollectorStatusResponse> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     fallbackProfilerEnabled = false;
     return collectorStatus();
   }
@@ -866,16 +1261,21 @@ export async function collectorPause(): Promise<CollectorStatusResponse> {
 }
 
 export async function collectorStatus(): Promise<CollectorStatusResponse> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
+    const converged = fallbackKbSamples >= 48;
     return {
       enabled: fallbackProfilerEnabled,
-      state: fallbackProfilerEnabled ? "collecting" : "off",
+      state: !fallbackProfilerEnabled
+        ? "off"
+        : converged
+        ? "auto_paused_converged"
+        : "collecting",
       gate_state: "human_collectable",
       keyboard_samples: fallbackKbSamples,
       mouse_samples: fallbackMouseSamples,
-      convergence_progress: Math.min(0.99, fallbackKbSamples / 48),
+      convergence_progress: converged ? 1 : Math.min(0.99, fallbackKbSamples / 48),
       rotated_archive_count: 0,
-      state_seq: Date.now(),
+      state_seq: nextFallbackSeq(),
       provenance_stats: {
         admitted_human_events: fallbackKbSamples,
         rejected_synthetic_software: 0,
@@ -889,7 +1289,7 @@ export async function collectorStatus(): Promise<CollectorStatusResponse> {
 }
 
 export async function hubHealth(): Promise<HubHealthResponse> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       version: "3.4.0",
       runner_armed: fallbackActive,
@@ -901,7 +1301,7 @@ export async function hubHealth(): Promise<HubHealthResponse> {
         last_latency_us: 0,
         circuit_open: false,
       },
-      state_seq: Date.now(),
+      state_seq: nextFallbackSeq(),
       modules: [
         { name: "hub", status: "healthy", independent_lifecycle: true },
         { name: "collector", status: fallbackProfilerEnabled ? "collecting" : "paused", independent_lifecycle: true },
@@ -915,7 +1315,7 @@ export async function hubHealth(): Promise<HubHealthResponse> {
 }
 
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       os: "browser",
       display_server: "dom",
@@ -928,7 +1328,7 @@ export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
 }
 
 export async function getMotorPolicyStats(): Promise<PolicyObservabilityStats> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       neural_calls: 0,
       fallback_calls: 0,
@@ -944,7 +1344,7 @@ export async function promoteCalibrationArtifact(
   artifactPath: string,
   manifestJson: string
 ): Promise<PolicyObservabilityStats> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return getMotorPolicyStats();
   }
   return invoke<PolicyObservabilityStats>("promote_calibration_artifact", {
@@ -956,7 +1356,10 @@ export async function promoteCalibrationArtifact(
 export async function subscribeCollectorState(
   onCollector: (status: CollectorStatusResponse) => void
 ): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
+  if (useOfflineDemoFallback()) return () => {};
+  if (!isTauriRuntime()) {
+    return subscribeSseTopic<CollectorStatusResponse>("collector://state", onCollector);
+  }
   const unlisten: UnlistenFn = await listen<CollectorStatusResponse>(
     "collector://state",
     (event) => onCollector(event.payload)
@@ -977,7 +1380,7 @@ export interface NativeCalibrationReport {
 }
 
 export async function runNativeCalibration(): Promise<NativeCalibrationReport> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       artifact_sha256: "browser-preview",
       artifact_bytes: 0,
@@ -992,7 +1395,7 @@ export async function runNativeCalibration(): Promise<NativeCalibrationReport> {
 }
 
 export async function rollbackCalibrationArtifact(): Promise<PolicyObservabilityStats> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return getMotorPolicyStats();
   }
   return invoke<PolicyObservabilityStats>("rollback_calibration_artifact");
@@ -1007,7 +1410,7 @@ export interface DriftReport {
 }
 
 export async function checkCalibrationDrift(): Promise<DriftReport> {
-  if (!isTauriRuntime()) {
+  if (useOfflineDemoFallback()) {
     return {
       psi_ln: 0,
       status: "insufficient_data",

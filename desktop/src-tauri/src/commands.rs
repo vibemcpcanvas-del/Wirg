@@ -94,11 +94,12 @@ fn apply_project_to_runtime(state: &State<'_, AppState>, project: &Project) {
     // Always reset confirmation to false on project switch when targeting a real OS window.
     let confirmed = mode == TargetMode::Virtual;
     let _ = state.runtime.configure_target(mode, title, confirmed);
-    if !project.settings.assistant_model.trim().is_empty() {
+    let model_trimmed = project.settings.assistant_model.trim();
+    if SUPPORTED_MODELS.contains(&model_trimmed) {
         *state
             .selected_model
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = project.settings.assistant_model.clone();
+            .unwrap_or_else(|e| e.into_inner()) = model_trimmed.to_string();
     }
 }
 
@@ -197,6 +198,7 @@ pub fn save_project(
     title: Option<String>,
     rules: Option<Vec<InputRule>>,
     keymap_data: Option<crate::rules::KeymapConfig>,
+    graph_data: Option<Value>,
     chat_history: Option<Vec<Value>>,
     settings: Option<ProjectSettings>,
 ) -> Result<Project, String> {
@@ -213,6 +215,9 @@ pub fn save_project(
     }
     if let Some(new_rules) = rules {
         project.keymap_data.input_rules = new_rules;
+    }
+    if let Some(new_graph) = graph_data {
+        project.graph_data = new_graph;
     }
     if let Some(new_chat) = chat_history {
         project.chat_history = new_chat;
@@ -528,12 +533,23 @@ pub fn preview_input_queue(
     let project = store(&state)
         .load_project(&project_id)
         .map_err(|e| e.to_string())?;
-    let keys: Vec<String> = project
+    let mut keys: Vec<String> = project
         .keymap_data
         .input_rules
         .iter()
         .flat_map(|r| r.keys.iter().cloned())
         .collect();
+    for b_rule in &project.keymap_data.behavior_rules {
+        for effect in &b_rule.effects {
+            match effect {
+                crate::rules::BehaviorEffect::DispatchKeys { keys: eff_keys }
+                | crate::rules::BehaviorEffect::DispatchRandomKey { keys: eff_keys } => {
+                    keys.extend(eff_keys.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+    }
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -701,8 +717,15 @@ pub fn get_profiler_status(state: State<'_, AppState>) -> HabitProfilerStatus {
 }
 
 #[tauri::command]
-pub fn set_profiler_enabled(state: State<'_, AppState>, enabled: bool) -> HabitProfilerStatus {
-    state.profiler.set_enabled(enabled)
+pub fn set_profiler_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> HabitProfilerStatus {
+    use tauri::Emitter;
+    let res = state.profiler.set_enabled(enabled);
+    let _ = app.emit("collector://state", state.profiler.collector_status_response());
+    res
 }
 
 #[tauri::command]
@@ -716,8 +739,16 @@ pub fn set_telemetry_logging_enabled(
 #[tauri::command]
 pub fn ingest_habit_key_sample(
     state: State<'_, AppState>,
-    sample: KeystrokeSample,
+    mut sample: KeystrokeSample,
 ) -> HabitProfilerStatus {
+    let Ok(canonical_key) = crate::rules::normalize_key_name(&sample.key) else {
+        return state.profiler.status();
+    };
+    sample.key = canonical_key;
+    sample.prev_key = sample
+        .prev_key
+        .as_deref()
+        .and_then(|pk| crate::rules::normalize_key_name(pk).ok());
     if state.runtime.authority.state() != AuthorityState::Armed {
         if let Some(cal) = state.profiler.ingest_key_sample(sample) {
             let mut motor = state
@@ -750,8 +781,14 @@ pub fn ingest_habit_mouse_sample(
 }
 
 #[tauri::command]
-pub fn reset_habit_profiler(state: State<'_, AppState>) -> HabitProfilerStatus {
-    state.profiler.reset_collection()
+pub fn reset_habit_profiler(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> HabitProfilerStatus {
+    use tauri::Emitter;
+    let res = state.profiler.reset_collection();
+    let _ = app.emit("collector://state", state.profiler.collector_status_response());
+    res
 }
 
 #[tauri::command]
@@ -814,15 +851,27 @@ fn _default_model_check() -> &'static str {
 
 
 #[tauri::command]
-pub fn collector_start(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+pub fn collector_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> crate::hub_contract::CollectorStatusResponse {
+    use tauri::Emitter;
     state.profiler.set_enabled(true);
-    state.profiler.collector_status_response()
+    let status = state.profiler.collector_status_response();
+    let _ = app.emit("collector://state", &status);
+    status
 }
 
 #[tauri::command]
-pub fn collector_pause(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+pub fn collector_pause(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> crate::hub_contract::CollectorStatusResponse {
+    use tauri::Emitter;
     state.profiler.set_enabled(false);
-    state.profiler.collector_status_response()
+    let status = state.profiler.collector_status_response();
+    let _ = app.emit("collector://state", &status);
+    status
 }
 
 #[tauri::command]
@@ -911,10 +960,14 @@ pub async fn promote_calibration_artifact(
         let target_dir = workspace.join(".adaptive-runner").join("models");
         let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
         let target_manifest = target_dir.join("manifest.json");
-        crate::security_io::write_secure_atomic(&target_bin, &bytes)
+        crate::self_calibrate::atomic_write_with_rollback(&target_bin, &bytes)
             .map_err(|e| format!("failed to persist artifact: {e}"))?;
-        crate::security_io::write_secure_atomic(&target_manifest, manifest_json.as_bytes())
-            .map_err(|e| format!("failed to persist manifest: {e}"))?;
+        if let Err(e) =
+            crate::self_calibrate::atomic_write_with_rollback(&target_manifest, manifest_json.as_bytes())
+        {
+            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
+            return Err(format!("failed to persist manifest: {e}"));
+        }
         Ok(runtime.motor_policy_stats())
     })
     .await

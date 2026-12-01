@@ -4,6 +4,7 @@ pub mod commands;
 pub mod habit_profiler;
 pub mod hid_bridge;
 pub mod hid_usage;
+pub mod http_bridge;
 pub use adaptive_core::integrity;
 pub mod llm;
 pub mod motor;
@@ -107,6 +108,10 @@ pub fn run() {
             let app_handle_state = app.handle().clone();
             let app_handle_collector = app.handle().clone();
             let rt_state_ref = Arc::clone(&rt);
+            let sse_broadcaster = http_bridge::SseBroadcaster::new();
+            let sse_tick = sse_broadcaster.clone();
+            let sse_state = sse_broadcaster.clone();
+            let sse_collector = sse_broadcaster.clone();
 
             rt.set_habit_profiler(Arc::clone(&state.profiler));
             rt.set_observers(
@@ -114,12 +119,15 @@ pub fn run() {
                     // Passive read-only cadence observation — zero interference with motor loop.
                     profiler_tick.record_cadence_observation(event.dwell_ms, event.interval_ms);
                     let _ = app_handle_tick.emit("runner://tick", event);
+                    sse_tick.emit_json("runner://tick", event);
                 }),
                 Arc::new(move || {
                     let snap = build_snapshot(&rt_state_ref);
-                    let _ = app_handle_state.emit("runner://state", snap);
+                    let _ = app_handle_state.emit("runner://state", &snap);
+                    sse_state.emit_json("runner://state", &snap);
                     let c_status = profiler_state.collector_status_response();
-                    let _ = app_handle_state.emit("collector://state", c_status);
+                    let _ = app_handle_state.emit("collector://state", &c_status);
+                    sse_state.emit_json("collector://state", &c_status);
                 }),
             );
 
@@ -141,10 +149,12 @@ pub fn run() {
                         );
                         if last_sig.as_ref() != Some(&sig) {
                             last_sig = Some(sig);
-                            let _ = app_handle_collector.emit("collector://state", st);
+                            let _ = app_handle_collector.emit("collector://state", &st);
+                            sse_collector.emit_json("collector://state", &st);
                         }
                     }
                 });
+            http_bridge::spawn_loopback_http_server(app.handle().clone(), sse_broadcaster);
             rt.install_global_hotkeys();
 
             // System tray for silent background habit profiling when minimized/closed.
