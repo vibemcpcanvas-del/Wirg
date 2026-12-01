@@ -236,6 +236,20 @@
           }
         }
       }
+    },
+    "/v1/calibration/drift": {
+      "get": {
+        "operationId": "check_calibration_drift",
+        "tags": [
+          "Calibration"
+        ],
+        "summary": "Compute natural-log PSI cadence drift between baseline and recent verified human telemetry",
+        "responses": {
+          "200": {
+            "description": "Natural-log PSI drift report"
+          }
+        }
+      }
     }
   },
   "components": {

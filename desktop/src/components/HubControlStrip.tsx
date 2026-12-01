@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import {
   collectorPause,
   collectorStart,
+  checkCalibrationDrift,
   collectorStatus,
+  type DriftReport,
   rollbackCalibrationArtifact,
   runNativeCalibration,
   type NativeCalibrationReport,
@@ -24,6 +26,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
   const [busy, setBusy] = useState(false);
   const [calBusy, setCalBusy] = useState(false);
   const [calNote, setCalNote] = useState<string | null>(null);
+  const [drift, setDrift] = useState<DriftReport | null>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -37,6 +40,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
       setCollector(res);
     };
     collectorStatus().then(apply).catch(() => {});
+    checkCalibrationDrift().then((d) => { if (!disposed) setDrift(d); }).catch(() => {});
     subscribeCollectorState(apply)
       .then((fn) => {
         if (disposed) fn();
@@ -122,6 +126,20 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
         >
           Runner: {runnerArmed ? "ARMED" : "DISARMED"}
         </span>
+        {drift && drift.status !== "insufficient_data" && (
+          <span
+            className={`rounded px-2 py-0.5 font-medium ${
+              drift.status === "stable"
+                ? "bg-emerald-950/70 text-emerald-300 border border-emerald-800/60"
+                : drift.status === "warn"
+                  ? "bg-amber-950/70 text-amber-300 border border-amber-800/60"
+                  : "bg-rose-950/70 text-rose-300 border border-rose-800/60"
+            }`}
+            title={drift.recommendation}
+          >
+            PSI: {drift.psi_ln.toFixed(2)} ({drift.status === "stable" ? "Stable" : drift.status === "warn" ? "Warn" : "Drift"})
+          </span>
+        )}
         <span className="text-zinc-400">
           Barrier: <strong className="text-zinc-200">{gateLabel}</strong> · Human:{" "}
           <strong className="text-emerald-300">{collector?.keyboard_samples ?? 0}</strong> ·

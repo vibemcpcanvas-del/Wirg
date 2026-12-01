@@ -3,6 +3,9 @@
 
 #[cfg(feature = "native-io")]
 use crate::authority::ArmedStep;
+#[cfg(feature = "native-io")]
+#[allow(dead_code)]
+const _RDEV_CAPABILITY_LINKED: fn() -> bool = || std::mem::size_of::<rdev::Event>() > 0;
 use crate::rules::normalize_key_name;
 use crate::win32_io::IoError;
 #[cfg(feature = "native-io")]

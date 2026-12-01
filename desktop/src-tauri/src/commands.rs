@@ -1068,3 +1068,36 @@ pub async fn rollback_calibration_artifact(
     .await
     .map_err(|e| format!("rollback worker panicked: {e}"))?
 }
+
+/// Evaluates natural-log (`ln`) PSI cadence drift across recorded `.arlog` human telemetry (`/v1/calibration/drift`).
+#[tauri::command]
+pub async fn check_calibration_drift(
+    state: State<'_, AppState>,
+) -> Result<crate::drift::DriftReport, String> {
+    let workspace = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let telemetry_dir = workspace.join(".adaptive-runner").join("telemetry");
+        let arlog_path = std::fs::read_dir(&telemetry_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("arlog"))
+                    .max()
+            });
+        let Some(path) = arlog_path else {
+            return Ok(crate::drift::compute_timing_psi_ln(&[], &[]));
+        };
+        let samples = crate::self_calibrate::parse_arlog_human_samples(&path)
+            .map_err(|e| format!("failed to parse .arlog for drift check: {e}"))?;
+        let holds_ms: Vec<f64> = samples
+            .log_holds
+            .iter()
+            .map(|lh| lh.exp() * 1000.0)
+            .collect();
+        let mid = holds_ms.len() / 2;
+        Ok(crate::drift::compute_timing_psi_ln(&holds_ms[..mid], &holds_ms[mid..]))
+    })
+    .await
+    .map_err(|e| format!("drift check worker panicked: {e}"))?
+}

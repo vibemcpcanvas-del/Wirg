@@ -18,6 +18,7 @@ pub mod project_store;
 pub mod raw_input_guard;
 pub use adaptive_core::rules;
 pub mod runner;
+pub use adaptive_core::drift;
 pub use adaptive_core::self_calibrate;
 pub use adaptive_core::telemetry_adapter;
 pub mod vision_adapter;
@@ -235,6 +236,7 @@ pub fn run() {
             commands::promote_calibration_artifact,
             commands::run_native_calibration,
             commands::rollback_calibration_artifact,
+            commands::check_calibration_drift,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Adaptive Runner desktop");

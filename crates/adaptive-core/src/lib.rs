@@ -7,3 +7,4 @@ pub mod provenance;
 pub mod rules;
 pub mod telemetry_adapter;
 pub mod self_calibrate;
+pub mod drift;

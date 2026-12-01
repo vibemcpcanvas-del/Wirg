@@ -997,3 +997,24 @@ export async function rollbackCalibrationArtifact(): Promise<PolicyObservability
   }
   return invoke<PolicyObservabilityStats>("rollback_calibration_artifact");
 }
+
+export interface DriftReport {
+  psi_ln: number;
+  status: "insufficient_data" | "stable" | "warn" | "halt_drift";
+  baseline_n: number;
+  candidate_n: number;
+  recommendation: string;
+}
+
+export async function checkCalibrationDrift(): Promise<DriftReport> {
+  if (!isTauriRuntime()) {
+    return {
+      psi_ln: 0,
+      status: "insufficient_data",
+      baseline_n: 0,
+      candidate_n: 0,
+      recommendation: "Collect at least 20 verified human keystrokes to evaluate drift.",
+    };
+  }
+  return invoke<DriftReport>("check_calibration_drift");
+}
