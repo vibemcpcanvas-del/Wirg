@@ -16,7 +16,7 @@ class TestPhase17To20V33Hub(unittest.TestCase):
     def test_v33_deliverables_and_roadmap_exist(self) -> None:
         required = [
             "harness/build/phase-17-20-v3.3-hub-roadmap.md",
-            "desktop/src-tauri/src/provenance.rs",
+            "crates/adaptive-core/src/provenance.rs",
             "desktop/src-tauri/src/security_io.rs",
             "desktop/src-tauri/src/rt_affinity.rs",
             "desktop/src-tauri/src/hub_contract.rs",
@@ -28,7 +28,6 @@ class TestPhase17To20V33Hub(unittest.TestCase):
 
     def test_all_v33_rust_modules_balanced_and_registered(self) -> None:
         for rel in [
-            "src/provenance.rs",
             "src/security_io.rs",
             "src/rt_affinity.rs",
             "src/hub_contract.rs",
@@ -39,9 +38,10 @@ class TestPhase17To20V33Hub(unittest.TestCase):
             "tests/e2e_safety_and_motor.rs",
         ]:
             check_balanced_delimiters(SRC_TAURI / rel)
+        check_balanced_delimiters(ROOT / "crates/adaptive-core/src/provenance.rs")
 
         lib_src = (SRC_TAURI / "src/lib.rs").read_text(encoding="utf-8")
-        for mod in ["pub mod provenance;", "pub mod security_io;", "pub mod rt_affinity;", "pub mod hub_contract;"]:
+        for mod in ["pub use adaptive_core::provenance;", "pub mod security_io;", "pub mod rt_affinity;", "pub mod hub_contract;"]:
             self.assertIn(mod, lib_src)
         for cmd in ["commands::collector_start", "commands::collector_pause", "commands::collector_status", "commands::hub_health"]:
             self.assertIn(cmd, lib_src)

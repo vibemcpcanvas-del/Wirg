@@ -37,7 +37,7 @@ def test_1_lock_order_and_blocking_audit() -> dict:
     file_stats = {}
 
     for fname in files:
-        p = SRC_TAURI / fname
+        p = (ROOT / "crates" / "adaptive-core" / "src" / fname) if fname == "arlog_store.rs" else (SRC_TAURI / fname)
         text = p.read_text(encoding="utf-8")
         prod = text.split("#[cfg(test)]", 1)[0]
         lines = prod.splitlines()

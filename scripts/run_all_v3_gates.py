@@ -44,7 +44,8 @@ def main() -> int:
     if args.with_frontend:
         steps.append(("Frontend TypeScript Build", ["npm", "run", "build"], ROOT / "desktop"))
     if args.with_cargo:
-        steps.append(("Rust Cargo Test", ["cargo", "test"], ROOT / "desktop" / "src-tauri"))
+        steps.append(("Pure Core Cargo Test (adaptive-core)", ["cargo", "test", "-p", "adaptive-core"], ROOT))
+        steps.append(("Rust Cargo Test (desktop)", ["cargo", "test"], ROOT / "desktop" / "src-tauri"))
 
     failed = [name for name, cmd, cwd in steps if not run_step(name, cmd, cwd)]
     print("\n============================================================")

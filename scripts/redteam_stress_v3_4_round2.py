@@ -137,7 +137,7 @@ def test_8_hid_disconnect_cascade_and_rtt_drift() -> Dict[str, Any]:
 
 def test_9_arlog_rotation_storm_and_scan_cost() -> Dict[str, Any]:
     """RT-11: .arlog 10 MiB full-file scan cost & Windows rotation duplicate-archive storm."""
-    arlog_rs = (RUST_SRC / "arlog_store.rs").read_text(encoding="utf-8")
+    arlog_rs = ((ROOT / "crates" / "adaptive-core" / "src" / "arlog_store.rs")).read_text(encoding="utf-8")
     renames_before_truncate = (
         arlog_rs.find("fs::rename(&tmp_path, &final_path)")
         < arlog_rs.find("create_fresh_arlog_file(active_path)")

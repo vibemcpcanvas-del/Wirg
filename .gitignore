@@ -21,3 +21,4 @@ desktop/src-tauri/gen/
 tmp/
 .system_generated/
 *.pyc
+/target/

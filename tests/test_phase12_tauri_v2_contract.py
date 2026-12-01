@@ -53,7 +53,7 @@ class TestTauriV2ContractParity(unittest.TestCase):
 
     def test_python_default_keymap_fields_match_rust_rules_struct(self) -> None:
         py_fields = set(default_keymap().to_mapping().keys()) | {"input_rules"}
-        rust_rules = (SRC_TAURI / "src/rules.rs").read_text(encoding="utf-8")
+        rust_rules = ((ROOT / "crates/adaptive-core/src/rules.rs")).read_text(encoding="utf-8")
         for field in py_fields:
             self.assertIn(f"pub {field}:", rust_rules, f"Rust KeymapConfig missing field: {field}")
 
@@ -62,10 +62,7 @@ class TestTauriV2ContractParity(unittest.TestCase):
             "capabilities/default.json",
             "src/lib.rs",
             "src/main.rs",
-            "src/rules.rs",
             "src/project_store.rs",
-            "src/authority.rs",
-            "src/integrity.rs",
             "src/win32_io.rs",
             "src/platform_io.rs",
             "src/hid_usage.rs",
@@ -74,7 +71,6 @@ class TestTauriV2ContractParity(unittest.TestCase):
             "src/motor.rs",
             "src/llm.rs",
             "src/runner.rs",
-            "src/telemetry_adapter.rs",
             "src/vision_adapter.rs",
             "src/commands.rs",
             "tests/e2e_safety_and_motor.rs",
@@ -83,6 +79,10 @@ class TestTauriV2ContractParity(unittest.TestCase):
             path = SRC_TAURI / rel
             self.assertTrue(path.is_file(), f"Missing Rust file: {rel}")
             self.assertGreater(path.stat().st_size, 60, f"Rust file unexpectedly empty: {rel}")
+        for core_rel in ["rules.rs", "authority.rs", "integrity.rs", "telemetry_adapter.rs", "provenance.rs", "arlog_store.rs"]:
+            cpath = ROOT / "crates/adaptive-core/src" / core_rel
+            self.assertTrue(cpath.is_file(), f"Missing adaptive-core file: {core_rel}")
+            self.assertGreater(cpath.stat().st_size, 60)
         self.assertTrue(
             (ROOT / "harness/context/ar-hub-protocol.md").is_file(),
             "Missing AR Hub 3-subsystem protocol specification",
