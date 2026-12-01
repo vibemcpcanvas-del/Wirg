@@ -92,6 +92,9 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-01 | `01acf21` | update | Merge pull request #3 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
+| 2026-12-01 | `9b0cb34` | `docs(plans)` | sync Phase 08-25 and M4 status with verified v3.4.0 implementation |
+| 2026-12-01 | `403ff71` | `feat(wirg)` | add bounded synchronous idle guard with fallback recursion and circuit breaker |
 | 2026-12-01 | `7ec0360` | update | Merge pull request #2 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
 | 2026-12-01 | `3fcd537` | `fix(self-calibrate)` | write rollback temp file with write handle before sync_all for Windows compatibility |
 | 2026-12-01 | `7a65cca` | `fix(ci)` | pass RUSTFLAGS via workflow env block for Windows PowerShell compatibility |
@@ -114,7 +117,4 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 | 2026-11-29 | `24b0d97` | `feat` | implement v2.2 physical kinematics (104-key/Fitts) and v2.3 USB HID + Raw Input isolation |
 | 2026-11-29 | `c917c88` | `fix(tauri)` | resolve non-windows native-io error conversion |
 | 2026-11-29 | `ab54f24` | `fix` | resolve H-1/H-2/H-3/M-1/M-2/M-3 runtime safety, gate, and UI review items |
-| 2026-11-29 | `8c89282` | `feat` | composable behavior engine + multi-benchmark keystroke mutation |
-| 2026-11-29 | `d837277` | `feat(ar-hub)` | add extensible telemetry and safety gate adapters |
-| 2026-11-28 | `cde9382` | `feat` | connect live Tauri v2 runtime, Win32 I/O, AI assistant settings, and per-project save/export/import |
 <!-- AUTO-LOG:END -->
