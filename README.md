@@ -92,19 +92,17 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
-| 2026-12-02 | `9873e8f` | update | Merge pull request #4 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
+| 2026-12-01 | `d8d4a03` | `fix(runner)` | restore sample_key_timing Option<f64> signature |
+| 2026-12-01 | `9e72a5f` | `fix(core,desktop,ui)` | apply Wave 1 Critical/High red-team audit fixes |
 | 2026-12-01 | `04dd3e1` | `chore(ci)` | pin all GitHub Actions to 40-char SHAs, enforce minimal permissions, and use draft-first release |
-| 2026-12-01 | `01acf21` | update | Merge pull request #3 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
 | 2026-12-01 | `9b0cb34` | `docs(plans)` | sync Phase 08-25 and M4 status with verified v3.4.0 implementation |
 | 2026-12-01 | `403ff71` | `feat(wirg)` | add bounded synchronous idle guard with fallback recursion and circuit breaker |
-| 2026-12-01 | `7ec0360` | update | Merge pull request #2 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
 | 2026-12-01 | `3fcd537` | `fix(self-calibrate)` | write rollback temp file with write handle before sync_all for Windows compatibility |
 | 2026-12-01 | `7a65cca` | `fix(ci)` | pass RUSTFLAGS via workflow env block for Windows PowerShell compatibility |
 | 2026-12-01 | `0068a19` | `fix(ci)` | align Windows installer bundle and rust-cache paths with workspace root |
 | 2026-12-01 | `2baa6c8` | `feat(drift)` | add natural-log PSI cadence drift monitor & Hub badge, eliminate final manifest warning (0 warnings on Linux & Windows) |
 | 2026-12-01 | `7a1f81a` | `feat(calibration)` | adapt neural timing head from Empirical-Bayes posterior, add one-click Rollback UI, and verify 10k soak |
 | 2026-12-01 | `f75b8be` | `feat(native-calibration)` | wire zero-Python one-click calibration, SHA-256 tamper guard, startup auto-load, and Hub UI |
-| 2026-12-01 | `13fff90` | update | Merge pull request #1 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
 | 2026-12-01 | `d1d52db` | `fix(debug)` | harden K-13 self-calibration fail-closed gates, fix bootstrap dpkg status check, wire 18/18 unified gates |
 | 2026-12-01 | `bb4b709` | `feat(K-13)` | port offline self-calibration & atomic rollback to native Rust adaptive-core |
 | 2026-12-01 | `4f0bc70` | `feat(K-12)` | split pure OS/GUI-free adaptive-core crate into Cargo workspace |
@@ -117,4 +115,6 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 | 2026-11-29 | `337b21f` | `fix(v2.4.1)` | fix RawMouse FFI padding, Raw Input debounce reset, HID chord mask/click/watchdog |
 | 2026-11-29 | `a7d6eb0` | `fix(tauri)` | gate windows detach_hid_controller with #[cfg(target_os = " windows\)] |
 | 2026-11-29 | `24b0d97` | `feat` | implement v2.2 physical kinematics (104-key/Fitts) and v2.3 USB HID + Raw Input isolation |
+| 2026-11-29 | `c917c88` | `fix(tauri)` | resolve non-windows native-io error conversion |
+| 2026-11-29 | `ab54f24` | `fix` | resolve H-1/H-2/H-3/M-1/M-2/M-3 runtime safety, gate, and UI review items |
 <!-- AUTO-LOG:END -->
