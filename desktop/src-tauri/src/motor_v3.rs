@@ -590,7 +590,10 @@ impl FingerOccupancy {
                     .unwrap_or(1.0);
                 let move_ms = 28.0 + 18.0 * dist_u;
                 let finger_wait = next_spec
-                    .map(|s| (self.free_at_ms[s.finger_id as usize] - self.last_down_ms).max(0.0))
+                    .map(|s| {
+                        let idx = (s.finger_id as usize).min(self.free_at_ms.len() - 1);
+                        (self.free_at_ms[idx] - self.last_down_ms).max(0.0)
+                    })
                     .unwrap_or(prev_hold);
                 finger_wait.max(prev_hold) + move_ms
             }
@@ -967,7 +970,11 @@ impl ClosedLoopPointerController {
             return Vec::new();
         }
         let dist_px = ((target_dx as f64).powi(2) + (target_dy as f64).powi(2)).sqrt().max(1.0);
-        let w_px = target_width_px.clamp(4.0, 400.0);
+        let w_px = if target_width_px.is_finite() {
+            target_width_px.clamp(4.0, 400.0)
+        } else {
+            32.0
+        };
         let id = (dist_px / w_px + 1.0).log2().max(0.5);
 
         // Normalize spatial coordinates by 1000 px so physical constants remain scale-invariant.

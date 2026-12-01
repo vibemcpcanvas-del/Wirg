@@ -40,6 +40,7 @@ def _collect_commits(repo_root: pathlib.Path, limit: int = MAX_ENTRIES) -> list[
         "-C",
         str(repo_root),
         "log",
+        "--no-merges",
         f"-n{limit * 2}",
         "--date=short",
         "--pretty=format:%ad%x1f%h%x1f%s",
@@ -85,7 +86,7 @@ def update_readme(repo_root: pathlib.Path) -> bool:
             re.escape(START_MARKER) + r".*?" + re.escape(END_MARKER),
             flags=re.DOTALL,
         )
-        updated = pattern.sub(block, original, count=1)
+        updated = pattern.sub(lambda _m: block, original, count=1)
     else:
         sep = "\n\n" if not original.endswith("\n\n") else ""
         updated = (

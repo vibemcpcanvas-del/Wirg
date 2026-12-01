@@ -68,16 +68,20 @@ pub fn compute_timing_psi_ln(baseline_ms: &[f64], candidate_ms: &[f64]) -> Drift
         cand_counts[bin_index_ms(v)] += 1;
     }
 
-    let n_base = baseline_ms.len() as f64;
-    let n_cand = candidate_ms.len() as f64;
+    let active_bins = (0..NUM_BINS)
+        .filter(|&b| base_counts[b] > 0 || cand_counts[b] > 0)
+        .count() as f64;
+    let alpha = 0.5_f64;
+    let denom_base = (baseline_ms.len() as f64) + alpha * active_bins;
+    let denom_cand = (candidate_ms.len() as f64) + alpha * active_bins;
 
     let mut psi = 0.0_f64;
     for b in 0..NUM_BINS {
         if base_counts[b] == 0 && cand_counts[b] == 0 {
             continue;
         }
-        let p = (base_counts[b] as f64 / n_base).max(EPSILON);
-        let q = (cand_counts[b] as f64 / n_cand).max(EPSILON);
+        let p = ((base_counts[b] as f64 + alpha) / denom_base).max(EPSILON);
+        let q = ((cand_counts[b] as f64 + alpha) / denom_cand).max(EPSILON);
         psi += (q - p) * (q / p).ln();
     }
 
@@ -143,5 +147,18 @@ mod tests {
     fn small_samples_return_insufficient_data() {
         let rep = compute_timing_psi_ln(&[80.0; 5], &[80.0; 5]);
         assert_eq!(rep.status, DriftStatus::InsufficientData);
+    }
+
+    #[test]
+    fn single_outlier_in_matching_sample_does_not_false_trigger_halt() {
+        let base = vec![90.0; 20];
+        let mut cand = vec![90.0; 19];
+        cand.push(400.0);
+        let rep = compute_timing_psi_ln(&base, &cand);
+        assert_ne!(
+            rep.status,
+            DriftStatus::HaltDrift,
+            "single outlier should not false-trigger HaltDrift: {rep:?}"
+        );
     }
 }

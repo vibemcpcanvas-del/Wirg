@@ -565,6 +565,7 @@ mod win32 {
             &mut size,
             header_size,
         ) == u32::MAX
+            || (size as usize) < std::mem::size_of::<RawInput>()
             || size as usize > 4096
         {
             return;

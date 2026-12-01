@@ -214,10 +214,18 @@ pub fn parse_arlog_human_samples(arlog_path: &Path) -> Result<ArlogHumanSamples,
         let mut parts = line.splitn(4, '|');
         let _magic = parts.next();
         let _seq = parts.next();
-        let _crc = parts.next();
+        let Some(crc_hex) = parts.next() else {
+            continue;
+        };
         let Some(json_str) = parts.next() else {
             continue;
         };
+        let Ok(expected_crc) = u32::from_str_radix(crc_hex.trim(), 16) else {
+            continue;
+        };
+        if crate::arlog_store::crc32_ieee(json_str.as_bytes()) != expected_crc {
+            continue;
+        }
         let Ok(rec) = serde_json::from_str::<Value>(json_str) else {
             continue;
         };
@@ -645,11 +653,15 @@ mod tests {
     fn arlog_parser_blocks_synthetic_records_fail_closed() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("sample.arlog");
-        let content = concat!(
-            "ARLOG1|1|deadbeef|{\"stream\":\"habit_key\",\"origin\":\"human_verified\",\"payload\":{\"dwell_ms\":92.0,\"flight_ms\":44.0}}\n",
-            "ARLOG1|2|deadbeef|{\"stream\":\"habit_key\",\"origin\":\"synthetic\",\"payload\":{\"dwell_ms\":85.0,\"flight_ms\":40.0}}\n",
-            "ARLOG1|3|deadbeef|{\"stream\":\"habit_mouse\",\"origin\":\"human_verified\",\"payload\":{\"distance_px\":240.0,\"target_width_px\":32.0,\"duration_ms\":620.0}}\n"
-        );
+        let make_line = |seq: u64, json: &str| {
+            let crc = crate::arlog_store::crc32_ieee(json.as_bytes());
+            format!("ARLOG1|{}|{:08x}|{}\n", seq, crc, json)
+        };
+        let mut content = String::new();
+        content.push_str(&make_line(1, r#"{"stream":"habit_key","origin":"human_verified","payload":{"dwell_ms":92.0,"flight_ms":44.0}}"#));
+        content.push_str(&make_line(2, r#"{"stream":"habit_key","origin":"synthetic","payload":{"dwell_ms":85.0,"flight_ms":40.0}}"#));
+        content.push_str(&make_line(3, r#"{"stream":"habit_mouse","origin":"human_verified","payload":{"distance_px":240.0,"target_width_px":32.0,"duration_ms":620.0}}"#));
+        content.push_str(concat!(r#"ARLOG1|4|deadbeef|{"stream":"habit_key","origin":"human_verified","payload":{"dwell_ms":99.0,"flight_ms":49.0}}"#, "\n"));
         fs::write(&path, content).unwrap();
 
         let samples = parse_arlog_human_samples(&path).unwrap();
@@ -728,16 +740,15 @@ mod tests {
     fn arlog_parser_blocks_evasion_variants_of_synthetic_tags() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("evasion.arlog");
-        let content = concat!(
-            r#"ARLOG1|1|abcd|{"stream":"habit_key","origin":" Synthetic ","payload":{"dwell_ms":90.0,"flight_ms":40.0}}"#, "
-",
-            r#"ARLOG1|2|abcd|{"stream":"habit_key","payload":{"source":"synthetic_v2","dwell_ms":90.0,"flight_ms":40.0}}"#, "
-",
-            r#"ARLOG1|3|abcd|{"stream":"habit_key","payload":{"is_synthetic":true,"dwell_ms":90.0,"flight_ms":40.0}}"#, "
-",
-            r#"ARLOG1|4|abcd|{"stream":"habit_key","origin":"human_verified","payload":{"dwell_ms":95.0,"flight_ms":45.0}}"#, "
-",
-        );
+        let make_line = |seq: u64, json: &str| {
+            let crc = crate::arlog_store::crc32_ieee(json.as_bytes());
+            format!("ARLOG1|{}|{:08x}|{}\n", seq, crc, json)
+        };
+        let mut content = String::new();
+        content.push_str(&make_line(1, r#"{"stream":"habit_key","origin":" Synthetic ","payload":{"dwell_ms":90.0,"flight_ms":40.0}}"#));
+        content.push_str(&make_line(2, r#"{"stream":"habit_key","payload":{"source":"synthetic_v2","dwell_ms":90.0,"flight_ms":40.0}}"#));
+        content.push_str(&make_line(3, r#"{"stream":"habit_key","payload":{"is_synthetic":true,"dwell_ms":90.0,"flight_ms":40.0}}"#));
+        content.push_str(&make_line(4, r#"{"stream":"habit_key","origin":"human_verified","payload":{"dwell_ms":95.0,"flight_ms":45.0}}"#));
         fs::write(&path, content).unwrap();
         let samples = parse_arlog_human_samples(&path).unwrap();
         assert_eq!(samples.rejected_synthetic, 3);

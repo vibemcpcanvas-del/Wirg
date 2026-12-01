@@ -46,6 +46,11 @@ class TestPhase17To20V33Hub(unittest.TestCase):
         for cmd in ["commands::collector_start", "commands::collector_pause", "commands::collector_status", "commands::hub_health"]:
             self.assertIn(cmd, lib_src)
 
+    def test_hub_control_strip_is_mounted_in_app_tsx(self) -> None:
+        app_src = (ROOT / "desktop/src/App.tsx").read_text(encoding="utf-8")
+        self.assertIn('import { HubControlStrip } from "./components/HubControlStrip"', app_src)
+        self.assertIn("<HubControlStrip", app_src)
+
     def test_openapi_v33_spec_valid_and_all_responses_have_descriptions(self) -> None:
         spec = json.loads((ROOT / "docs/openapi-v3.3.json").read_text(encoding="utf-8"))
         self.assertEqual(spec.get("openapi"), "3.1.0")

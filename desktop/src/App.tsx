@@ -25,6 +25,7 @@ import {
   connectHidAdapter,
   createProject,
   deleteProject,
+  disconnectHidAdapter,
   enumerateWindows,
   exportProjectJson,
   getAdapterStatus,
@@ -57,6 +58,7 @@ import {
   subscribeRunnerEvents,
 } from "./ipc/client";
 import { AdapterStrip } from "./components/AdapterStrip";
+import { HubControlStrip } from "./components/HubControlStrip";
 import { AssistantDrawer } from "./components/AssistantDrawer";
 import { InputQueueBar } from "./components/InputQueueBar";
 import { KeyboardReactor } from "./components/KeyboardReactor";
@@ -498,6 +500,20 @@ export default function App() {
     }
   }
 
+  async function handleDisconnectHid() {
+    if (hidConnecting || running) return;
+    setHidConnecting(true);
+    try {
+      await disconnectHidAdapter();
+      setAdapters(await getAdapterStatus());
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    } finally {
+      setHidConnecting(false);
+    }
+  }
+
   async function persistMessages(projectId: string, nextMessages: ChatItem[]) {
     setMessages(nextMessages);
     try {
@@ -514,6 +530,10 @@ export default function App() {
   }
 
   async function handleSelectProject(projectId: string) {
+    if (running) {
+      setErrorText("실행 중에는 프로젝트를 전환할 수 없습니다. 먼저 Pause해 주세요.");
+      return;
+    }
     try {
       const selected = await setActiveProject(projectId);
       await syncProjectUi(selected, windows);
@@ -525,6 +545,10 @@ export default function App() {
   }
 
   async function handleNewProject() {
+    if (running) {
+      setErrorText("실행 중에는 새 프로젝트를 생성할 수 없습니다. 먼저 Pause해 주세요.");
+      return;
+    }
     try {
       const created = await createProject(`Routine ${projects.length + 1}`);
       setProjects((prev) => [...prev, created]);
@@ -636,6 +660,10 @@ export default function App() {
 
   async function handleDeleteProject(e: React.MouseEvent, projectId: string) {
     e.stopPropagation();
+    if (running) {
+      setErrorText("실행 중에는 프로젝트를 삭제할 수 없습니다. 먼저 Pause해 주세요.");
+      return;
+    }
     if (projects.length <= 1) {
       setErrorText("마지막 프로젝트는 삭제할 수 없습니다.");
       return;
@@ -1129,6 +1157,7 @@ export default function App() {
           <div className="flex items-center gap-1">
             <select
               value={selectedTitle}
+              title={selectedTitle}
               onChange={(e) => void handleTargetChange(e.target.value)}
               disabled={running}
               className="h-8 max-w-[210px] px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-zinc-600 disabled:opacity-60"
@@ -1182,6 +1211,10 @@ export default function App() {
         </div>
       </header>
 
+      <div className="px-5 pt-2 shrink-0">
+        <HubControlStrip runnerArmed={running} />
+      </div>
+
       <RibbonMenu
         activeTab={ribbonTab}
         onSelectTab={(tab) => {
@@ -1215,6 +1248,7 @@ export default function App() {
             onSelectHidPort={setSelectedHidPort}
             onRefreshHidPorts={() => void refreshHidPorts()}
             onConnectHid={() => void handleConnectHid()}
+            onDisconnectHid={() => void handleDisconnectHid()}
           />
           <KeyboardReactor
             activeKey={activeKey}

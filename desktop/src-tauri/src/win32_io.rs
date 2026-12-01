@@ -337,9 +337,22 @@ impl<S: SensorAdapter, C: ControllerAdapter> ControllerAdapter
         action.validate()?;
         step.assert_current()?;
         let focus = self.sensor.focus_snapshot(&self.authorized_title);
+        let norm_fg = focus
+            .foreground_title
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches('●')
+            .trim();
+        let norm_auth = self
+            .authorized_title
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches('●')
+            .trim();
         if !focus.focus_valid
             || !focus.screen_bounds_valid
-            || focus.foreground_title != self.authorized_title
+            || norm_fg.is_empty()
+            || norm_fg != norm_auth
         {
             return Err(IoError::FocusMismatch {
                 expected: self.authorized_title.clone(),
@@ -1096,6 +1109,7 @@ pub mod win32_native {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .sample_mouse_click_dwell_ms();
+                    step.assert_current()?;
                     let button = action.mouse_button.unwrap_or_default();
                     Self::send_mouse_button(button, true)?;
                     precise_sleep(Duration::from_millis(dwell as u64));
