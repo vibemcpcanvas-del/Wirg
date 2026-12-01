@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd desktop
+exec ./node_modules/.bin/vite --host 0.0.0.0 --port "$PORT"

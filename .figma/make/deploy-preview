@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd desktop
+npm run build
+[[ -d "dist" ]] || {
+  echo "Expected build output at desktop/dist" >&2
+  exit 1
+}
+figma make deploy-preview --build-dir "dist"
