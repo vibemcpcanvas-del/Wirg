@@ -397,8 +397,10 @@ pub async fn get_adapter_status(state: State<'_, AppState>) -> Result<Vec<Adapte
             "Automation Idle · Fail-Closed".into()
         };
     let controller_detail = if target.mode == TargetMode::Windows {
-        if target.confirmed {
+        if target.confirmed && snap.active {
             format!("Armed · {}", target.title)
+        } else if target.confirmed {
+            format!("Ready · {}", target.title)
         } else {
             format!("Unconfirmed · {}", target.title)
         }
@@ -672,6 +674,9 @@ pub fn set_assistant_model(
     if trimmed.is_empty() {
         return Err("모델 이름을 선택해 주세요.".into());
     }
+    if !SUPPORTED_MODELS.contains(&trimmed) {
+        return Err(format!("지원하지 않는 모델입니다: {trimmed}"));
+    }
     *state
         .selected_model
         .lock()
@@ -943,7 +948,11 @@ pub async fn run_native_calibration(
                 rd.filter_map(Result::ok)
                     .map(|e| e.path())
                     .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("arlog"))
-                    .max()
+                    .max_by_key(|p| {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                    })
             });
 
         let parsed_samples = arlog_path
@@ -955,14 +964,16 @@ pub async fn run_native_calibration(
         };
 
         let target_dir = workspace.join(".adaptive-runner").join("models");
+        let staging_dir = target_dir.join(".staging");
         let cfg = crate::self_calibrate::SelfCalibrationConfig {
-            out_dir: target_dir.clone(),
+            out_dir: staging_dir.clone(),
             arlog_path,
             seed: 2026,
             min_samples_override: None,
         };
         let core_manifest = crate::self_calibrate::run_native_self_calibration(&cfg)
             .map_err(|e| format!("native self-calibration failed: {e}"))?;
+        let _ = std::fs::remove_dir_all(&staging_dir);
 
         // Produce exact GruMixLogNormWeights binary (ARMT magic, 74,616 fp32 params) adapted to human posterior
         let mut weights = crate::motor_onnx::GruMixLogNormWeights::initialized_prior(2026);
@@ -1083,7 +1094,11 @@ pub async fn check_calibration_drift(
                 rd.filter_map(Result::ok)
                     .map(|e| e.path())
                     .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("arlog"))
-                    .max()
+                    .max_by_key(|p| {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                    })
             });
         let Some(path) = arlog_path else {
             return Ok(crate::drift::compute_timing_psi_ln(&[], &[]));

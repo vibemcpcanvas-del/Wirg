@@ -73,7 +73,7 @@ impl Drop for ArmedStep {
     fn drop(&mut self) {
         self.active = false;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.step_owner == Some(self.owner) {
+        if guard.step_owner == Some(self.owner) && guard.generation == self.generation {
             guard.step_owner = None;
         }
     }
@@ -136,6 +136,7 @@ impl ControlAuthority {
             return Err(AuthorityError::CannotArmFromState);
         }
         guard.state = AuthorityState::Armed;
+        guard.step_owner = None;
         guard.generation += 1;
         Ok(())
     }
@@ -227,6 +228,7 @@ impl ControlAuthority {
         if guard.state != AuthorityState::ShutdownCheckpoint {
             guard.state = AuthorityState::Disarmed;
             guard.deadline = None;
+            guard.step_owner = None;
             guard.generation += 1;
         }
     }
@@ -307,5 +309,20 @@ mod tests {
         assert!(!auth.shutdown(|| saves += 1));
         assert_eq!(saves, 1);
         assert_eq!(auth.arm(), Err(AuthorityError::ShutdownTerminal));
+    }
+
+    #[test]
+    fn stale_armed_step_drop_does_not_clear_new_generation_owner() {
+        let auth = ControlAuthority::new();
+        auth.arm().unwrap();
+        let stale_step = auth.begin_authorized_step().unwrap().unwrap();
+        auth.fail_closed();
+        auth.arm().unwrap();
+        let active_step = auth.begin_authorized_step().unwrap().unwrap();
+        drop(stale_step);
+        assert!(active_step.assert_current().is_ok());
+        assert!(matches!(auth.begin_authorized_step(), Err(AuthorityError::ConcurrentStepNotAllowed)));
+        drop(active_step);
+        assert!(auth.begin_authorized_step().unwrap().is_some());
     }
 }

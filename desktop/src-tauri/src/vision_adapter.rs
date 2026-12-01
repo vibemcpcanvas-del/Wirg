@@ -16,11 +16,21 @@ static SHARED_PROBE_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std
 
 fn is_loopback_http_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("https://localhost")
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let host_ok = |prefix: &str| {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            after.is_empty() || after.starts_with(':') || after.starts_with('/')
+        } else {
+            false
+        }
+    };
+    host_ok("127.0.0.1") || host_ok("localhost") || host_ok("[::1]")
 }
 
 #[derive(Debug, Error)]

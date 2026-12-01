@@ -10,6 +10,7 @@ interface AdapterStripProps {
   onSelectHidPort: (portName: string) => void;
   onRefreshHidPorts: () => void;
   onConnectHid: () => void;
+  onDisconnectHid?: () => void;
 }
 
 function adapterIcon(id: string) {
@@ -29,6 +30,7 @@ export function AdapterStrip({
   onSelectHidPort,
   onRefreshHidPorts,
   onConnectHid,
+  onDisconnectHid,
 }: AdapterStripProps) {
   return (
     <section className="flex flex-col gap-2.5">
@@ -53,7 +55,7 @@ export function AdapterStrip({
           <div
             key={item.id}
             className={`relative rounded-xl border border-zinc-800/90 bg-[#111113] px-3.5 py-3 flex items-center gap-3 ${
-              item.id === "hardware_hid" && !item.connected ? "min-h-[88px] pb-11" : "min-h-[64px]"
+              item.id === "hardware_hid" ? "min-h-[88px] pb-11" : "min-h-[64px]"
             }`}
           >
             {adapterIcon(item.id)}
@@ -103,6 +105,18 @@ export function AdapterStrip({
                 >
                   <Link2 className="w-3 h-3" />
                   Connect
+                </button>
+              </div>
+            )}
+            {item.id === "hardware_hid" && item.connected && onDisconnectHid && (
+              <div className="absolute left-3 right-3 bottom-2 flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={onDisconnectHid}
+                  disabled={hidConnecting}
+                  className="h-6 px-2.5 flex items-center gap-1 rounded border border-zinc-700 text-[10px] text-zinc-300 hover:text-rose-300 hover:border-rose-700/60 disabled:opacity-40"
+                >
+                  Disconnect
                 </button>
               </div>
             )}

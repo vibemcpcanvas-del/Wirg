@@ -25,7 +25,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
   const [collector, setCollector] = useState<CollectorStatusResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [calBusy, setCalBusy] = useState(false);
-  const [calNote, setCalNote] = useState<string | null>(null);
+  const [calNote, setCalNote] = useState<{ text: string; isError: boolean } | null>(null);
   const [drift, setDrift] = useState<DriftReport | null>(null);
 
   useEffect(() => {
@@ -39,8 +39,12 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
       if (seq > 0) lastSeq = seq;
       setCollector(res);
     };
+    const refreshDrift = () => {
+      checkCalibrationDrift().then((d) => { if (!disposed) setDrift(d); }).catch(() => {});
+    };
     collectorStatus().then(apply).catch(() => {});
-    checkCalibrationDrift().then((d) => { if (!disposed) setDrift(d); }).catch(() => {});
+    refreshDrift();
+    const driftTimer = window.setInterval(refreshDrift, 15000);
     subscribeCollectorState(apply)
       .then((fn) => {
         if (disposed) fn();
@@ -49,6 +53,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
       .catch(() => {});
     return () => {
       disposed = true;
+      window.clearInterval(driftTimer);
       unsub?.();
     };
   }, [runnerArmed]);
@@ -58,9 +63,13 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
     setCalBusy(true);
     try {
       const report: NativeCalibrationReport = await runNativeCalibration();
-      setCalNote(`Calibrated (${report.artifact_sha256.slice(0, 8)} · W2 ${report.w2_fit_ms.toFixed(1)}ms)`);
-    } catch {
-      setCalNote("Calibration failed");
+      setCalNote({
+        text: `Calibrated (${report.artifact_sha256.slice(0, 8)} · W2 ${report.w2_fit_ms.toFixed(1)}ms)`,
+        isError: false,
+      });
+      checkCalibrationDrift().then(setDrift).catch(() => {});
+    } catch (err) {
+      setCalNote({ text: `Calibration failed: ${String(err)}`, isError: true });
     } finally {
       setCalBusy(false);
     }
@@ -71,9 +80,10 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
     setCalBusy(true);
     try {
       await rollbackCalibrationArtifact();
-      setCalNote("Rolled back to .prev");
+      setCalNote({ text: "Rolled back to .prev", isError: false });
+      checkCalibrationDrift().then(setDrift).catch(() => {});
     } catch {
-      setCalNote("No .prev backup");
+      setCalNote({ text: "No .prev backup", isError: true });
     } finally {
       setCalBusy(false);
     }
@@ -85,6 +95,8 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
     try {
       const next = collector?.enabled ? await collectorPause() : await collectorStart();
       setCollector(next);
+    } catch (err) {
+      setCalNote({ text: `Collector toggle failed: ${String(err)}`, isError: true });
     } finally {
       setBusy(false);
     }
@@ -147,7 +159,13 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
         </span>
       </div>
       <div className="flex items-center gap-2">
-        {calNote && <span className="text-[11px] text-emerald-300">{calNote}</span>}
+        {calNote && (
+          <span
+            className={`text-[11px] select-text ${calNote.isError ? "text-rose-300" : "text-emerald-300"}`}
+          >
+            {calNote.text}
+          </span>
+        )}
         <button
           type="button"
           disabled={calBusy}

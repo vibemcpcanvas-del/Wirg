@@ -66,7 +66,12 @@ pub fn run() {
     let _ = rt_affinity::disable_process_timer_throttling();
     let workspace = resolve_workspace_root();
     let profiler = Arc::new(HabitProfilerService::initialize(&workspace));
-    let mut boot_motor = HumanMotorEngine::new(profiler.initial_calibration(), 17);
+    let boot_seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(std::process::id()).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut boot_motor = HumanMotorEngine::new(profiler.initial_calibration(), boot_seed.max(1));
     {
         let model_dir = workspace.join(".adaptive-runner").join("models");
         let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");

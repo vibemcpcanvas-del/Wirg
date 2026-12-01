@@ -85,7 +85,8 @@ export function CadenceMonitorPanel({ series }: CadenceMonitorPanelProps) {
   const plotH = height - padTop - padBottom;
 
   const yToPx = (val: number) => {
-    const clamped = Math.max(cfg.yMin, Math.min(cfg.yMax, val));
+    const safeVal = Number.isFinite(val) ? val : cfg.yMin;
+    const clamped = Math.max(cfg.yMin, Math.min(cfg.yMax, safeVal));
     const ratio = (clamped - cfg.yMin) / Math.max(1e-6, cfg.yMax - cfg.yMin);
     return padTop + plotH * (1 - ratio);
   };

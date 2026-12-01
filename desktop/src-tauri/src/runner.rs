@@ -111,16 +111,26 @@ pub struct BehaviorEngine {
 
 impl BehaviorEngine {
     pub fn sync_keymap(&mut self, km: &KeymapConfig) {
+        self.vars
+            .retain(|k, _| km.state_vars.iter().any(|v| v.name == *k));
         for var in &km.state_vars {
             self.vars.entry(var.name.clone()).or_insert(var.initial);
         }
+        self.pools
+            .retain(|k, _| km.timer_pools.iter().any(|p| p.id == *k));
         for pool in &km.timer_pools {
             self.pools.entry(pool.id.clone()).or_default();
         }
+        self.open_windows
+            .retain(|k, _| km.reaction_windows.iter().any(|w| w.id == *k));
     }
 
     pub fn reset_run_timers(&mut self) {
         self.last_interval_fire.clear();
+        for slots in self.pools.values_mut() {
+            slots.clear();
+        }
+        self.open_windows.clear();
         if self.rng_state == 0 {
             self.rng_state = now_millis() ^ 0x9E37_79B9_7F4A_7C15;
         }
@@ -216,22 +226,30 @@ impl BehaviorEngine {
                         max,
                         step,
                     } => {
-                        let cur = self.vars.get(var).copied().unwrap_or(*min as f64).round() as i64;
-                        let span = (max - min) + 1;
+                        let cur = self.vars.get(var).copied().unwrap_or(*min as f64).round() as i128;
+                        let min128 = i128::from(*min);
+                        let max128 = i128::from(*max);
+                        let step128 = i128::from(*step);
+                        let span = max128 - min128 + 1;
                         let next = if span <= 0 {
-                            *min
+                            min128
                         } else {
-                            let offset = (cur - min + step).rem_euclid(span);
-                            min + offset
+                            let offset = (cur - min128 + step128).rem_euclid(span);
+                            min128 + offset
                         };
                         self.vars.insert(var.clone(), next as f64);
                     }
                     BehaviorEffect::SetVar { var, value } => {
-                        self.vars.insert(var.clone(), *value);
+                        if value.is_finite() {
+                            self.vars.insert(var.clone(), *value);
+                        }
                     }
                     BehaviorEffect::AddVar { var, delta } => {
                         let cur = self.vars.get(var).copied().unwrap_or(0.0);
-                        self.vars.insert(var.clone(), cur + delta);
+                        let updated = cur + delta;
+                        if updated.is_finite() {
+                            self.vars.insert(var.clone(), updated);
+                        }
                     }
                     BehaviorEffect::TriggerPool {
                         pool_id,
@@ -869,7 +887,9 @@ impl RunnerRuntime {
                             time_ms,
                         } => {
                             if rt.authority.state() != AuthorityState::Armed {
-                                if let Some(key_name) = vk_to_key_name(vk_code as u16) {
+                                let key_name = vk_to_key_name(vk_code as u16)
+                                    .unwrap_or_else(|| format!("VK_{:02X}", vk_code & 0xFF));
+                                {
                                     let prof = rt
                                         .habit_profiler
                                         .lock()
@@ -1048,12 +1068,21 @@ impl RunnerRuntime {
         Ok(())
     }
 
-    pub fn pause(&self) {
-        self.authority.fail_closed();
+    fn disarm_and_notify_profiler(&self) {
         self.set_hook_armed(false);
-        if let Some(prof) = self.habit_profiler.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(prof) = self
+            .habit_profiler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             prof.notify_runner_disarmed(monotonic_ms());
         }
+    }
+
+    pub fn pause(&self) {
+        self.authority.fail_closed();
+        self.disarm_and_notify_profiler();
         self.waiting_for_focus.store(false, Ordering::Release);
         self.worker_active.store(false, Ordering::Release);
         *self
@@ -1124,7 +1153,6 @@ impl RunnerRuntime {
         // press-to-press contract. The loop polling timestamp is intentionally not used here.
         let mut prev_press_at: Option<Instant> = None;
         let mut prev_dwell_ms: Option<u32> = None;
-        let mut prev_dispatched_key: Option<String> = None;
         {
             let mut engine = self
                 .behavior_engine
@@ -1134,12 +1162,16 @@ impl RunnerRuntime {
         }
         let loop_start = Instant::now();
         let mut pending_behavior_keys: VecDeque<(String, String)> = VecDeque::new();
+        let mut prev_dispatched_key: Option<String> = None;
 
         while self.worker_active.load(Ordering::Acquire) {
             if crate::win32_io::take_atomic_emergency_shutdown() {
                 self.pressed_ledger.trigger_abort();
                 let _ = self.pressed_ledger.atomic_drain_all();
                 self.authority.fail_closed();
+                self.worker_active.store(false, Ordering::Release);
+                self.disarm_and_notify_profiler();
+                self.notify_state();
                 break;
             }
             let now_mono = Instant::now();
@@ -1149,7 +1181,7 @@ impl RunnerRuntime {
             if self.breaker.is_tripped() {
                 self.authority.fail_closed();
                 self.worker_active.store(false, Ordering::Release);
-                self.set_hook_armed(false);
+                self.disarm_and_notify_profiler();
                 self.notify_state();
                 break;
             }
@@ -1279,7 +1311,7 @@ impl RunnerRuntime {
                 };
                 self.breaker.trip(detail.clone());
                 self.worker_active.store(false, Ordering::Release);
-                self.set_hook_armed(false);
+                self.disarm_and_notify_profiler();
                 *self
                     .last_status_detail
                     .lock()
@@ -1379,7 +1411,6 @@ impl RunnerRuntime {
                     }
                     prev_press_at = Some(press_started_at);
                     prev_dwell_ms = Some(dwell_ms);
-                    prev_dispatched_key = Some(key.clone());
                     if let DispatchSource::InputRule(rule_idx) = source {
                         last_fired.insert(rule_idx, Instant::now());
                         if let Some((selected_idx, next_cursor)) = selected_key_cursor {
@@ -1388,6 +1419,7 @@ impl RunnerRuntime {
                         }
                     }
                     self.total_dispatched.fetch_add(1, Ordering::AcqRel);
+                    prev_dispatched_key = Some(key.clone());
 
                     telemetry.actions.push(key.clone());
                     if telemetry.intervals.len() > MAX_TELEMETRY_WINDOW {
@@ -1427,6 +1459,7 @@ impl RunnerRuntime {
                             .unwrap_or_else(|e| e.into_inner()) =
                             format!("Breaker tripped: {}", report.reasons.join(", "));
                         self.worker_active.store(false, Ordering::Release);
+                        self.disarm_and_notify_profiler();
                         self.notify_state();
                         break;
                     }
@@ -1473,7 +1506,19 @@ impl RunnerRuntime {
                     // Wait randomized flight time (adjusted by rollover overlap) in small slices so Pause responds within ~30ms.
                     let flight_sleep_ms = (flight_ms.saturating_sub(rollover_ms) as u64).max(35);
                     let slice_end = Instant::now() + Duration::from_millis(flight_sleep_ms);
-                    while self.worker_active.load(Ordering::Acquire) && Instant::now() < slice_end {
+                    while self.worker_active.load(Ordering::Acquire)
+                        && self.authority.state() == AuthorityState::Armed
+                        && Instant::now() < slice_end
+                    {
+                        if crate::win32_io::take_atomic_emergency_shutdown() {
+                            self.pressed_ledger.trigger_abort();
+                            let _ = self.pressed_ledger.atomic_drain_all();
+                            self.authority.fail_closed();
+                            self.worker_active.store(false, Ordering::Release);
+                            self.disarm_and_notify_profiler();
+                            self.notify_state();
+                            break;
+                        }
                         let remaining = slice_end.saturating_duration_since(Instant::now());
                         if remaining <= Duration::from_millis(30) {
                             crate::win32_io::precise_sleep(remaining);
@@ -1522,6 +1567,7 @@ impl RunnerRuntime {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = format!("Stopped: {err}");
                     self.worker_active.store(false, Ordering::Release);
+                    self.disarm_and_notify_profiler();
                     self.notify_state();
                     break;
                 }

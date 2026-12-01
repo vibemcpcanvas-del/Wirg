@@ -16,7 +16,6 @@ use crate::motor::{HabitCalibration, KeystrokeSample};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -344,6 +343,8 @@ impl HabitProfilerService {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.key_samples.clear();
             guard.mouse_samples.clear();
+            guard.profile.keyboard.sample_count = 0;
+            guard.profile.mouse.sample_count = 0;
             guard.since_last_fit = 0;
             guard.consecutive_stable_fits = 0;
             guard.last_fit_mean_dwell = None;
@@ -686,16 +687,10 @@ impl HabitProfilerService {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let encoded = serde_json::to_string_pretty(profile).unwrap_or_else(|_| "{}".into());
-        let tmp_path = path.with_file_name(format!(".habit-profile.{}.tmp", Uuid::new_v4()));
-        {
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(encoded.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        let mut encoded = serde_json::to_string_pretty(profile)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        encoded.push('\n');
+        crate::security_io::write_secure_atomic(path, encoded.as_bytes())
     }
 }
 

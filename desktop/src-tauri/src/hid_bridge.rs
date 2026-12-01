@@ -344,6 +344,10 @@ impl SerialHidControllerAdapter {
                 return Err(error.into());
             }
             precise_sleep(Duration::from_millis(stagger_ms(12, 35)));
+            if let Err(error) = step.assert_current() {
+                let _ = self.emergency_release_all();
+                return Err(error.into());
+            }
         }
         if let Err(error) = self.key_down(main_with_modifiers, hold_ms) {
             let _ = self.emergency_release_all();
@@ -459,6 +463,7 @@ impl ControllerAdapter for SerialHidControllerAdapter {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .sample_mouse_click_dwell_ms();
+                step.assert_current()?;
                 let btn_mask = match action.mouse_button.unwrap_or_default() {
                     MouseButton::Left => 0x01,
                     MouseButton::Right => 0x02,
@@ -597,10 +602,15 @@ impl SerialTransport for SerialPortTransport {
                         return Ok(response);
                     }
                     if response.len() > 512 {
+                        self.alive.store(false, Ordering::Release);
                         return Err(TransportError::Disconnected(
                             "response frame exceeds 512 bytes".into(),
                         ));
                     }
+                }
+                Ok(0) => {
+                    self.alive.store(false, Ordering::Release);
+                    return Err(TransportError::Disconnected("serial EOF".into()));
                 }
                 Ok(_) => return Err(TransportError::Timeout),
                 Err(error)

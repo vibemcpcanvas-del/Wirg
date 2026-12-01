@@ -81,8 +81,11 @@ mod win_rt {
         let raw_bytes = buffer.as_ptr() as *const u8;
         let mut offset = 0usize;
         let mut sets: Vec<(u32, u8, u8)> = Vec::new();
-        while offset < returned_len as usize {
-            let info = unsafe { &*(raw_bytes.add(offset) as *const SYSTEM_CPU_SET_INFORMATION) };
+        let info_size = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+        while offset.saturating_add(info_size) <= returned_len as usize {
+            let info = unsafe {
+                std::ptr::read_unaligned(raw_bytes.add(offset) as *const SYSTEM_CPU_SET_INFORMATION)
+            };
             if info.Size == 0 {
                 break;
             }
@@ -94,7 +97,7 @@ mod win_rt {
                     cpu_set.EfficiencyClass,
                 ));
             }
-            offset += info.Size as usize;
+            offset = offset.saturating_add(info.Size as usize);
         }
 
         if sets.is_empty() {
