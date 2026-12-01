@@ -82,6 +82,20 @@ class TestApiSpecParity(unittest.TestCase):
         self.assertIn("state_seq", schemas["CollectorStatusResponse"]["required"])
         self.assertIn("state_seq", schemas["HubHealthResponse"]["required"])
 
+        client_ts = (ROOT / "desktop/src/ipc/client.ts").read_text(encoding="utf-8")
+        for schema_name, schema_def in schemas.items():
+            if schema_name == "PromoteCalibrationRequest":
+                continue
+            req_fields = set(schema_def.get("required", ()))
+            m = re.search(rf"export interface {re.escape(schema_name)}\s*\{{([^}}]+)\}}", client_ts)
+            self.assertIsNotNone(m, f"Missing flat TS interface for OpenAPI schema {schema_name}")
+            assert m is not None
+            ts_fields = set(re.findall(r"^\s*([a-zA-Z0-9_]+)\??\s*:", m.group(1), re.M))
+            self.assertTrue(
+                req_fields.issubset(ts_fields),
+                f"Schema {schema_name} missing TS fields: {req_fields - ts_fields}",
+            )
+
     def test_live_end_to_end_calibration_rollback_drift_and_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)

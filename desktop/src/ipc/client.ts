@@ -107,11 +107,13 @@ export interface Project {
   context_memory: ProjectContextMemory;
 }
 
+export interface PersistedProjectMeta {
+  title: string;
+  order: number;
+}
+
 export interface PortableProjectBundle {
-  meta: {
-    title: string;
-    order: number;
-  };
+  meta: PersistedProjectMeta;
   keymap_data: KeymapConfig;
   graph_data: Record<string, unknown>;
   chat_history: ChatEntry[];
@@ -1235,12 +1237,18 @@ export interface CollectorStatusResponse {
   state_seq: number;
 }
 
+export interface HubModuleSummary {
+  name: string;
+  status: string;
+  independent_lifecycle: boolean;
+}
+
 export interface HubHealthResponse {
   version: string;
   runner_armed: boolean;
   collector_enabled: boolean;
   motor_stats: PolicyObservabilityStats;
-  modules: Array<{ name: string; status: string; independent_lifecycle: boolean }>;
+  modules: HubModuleSummary[];
   state_seq: number;
 }
 
