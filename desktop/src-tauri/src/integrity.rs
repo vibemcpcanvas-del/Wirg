@@ -328,14 +328,28 @@ impl IntegrityCritic {
     /// Evaluates B1-B5 keystroke dynamics benchmarks and computes the minimum normalized
     /// distance (`min_margin`) from any detector's threshold boundary.
     pub fn analyze_benchmarks(&self, telemetry: &IntegrityTelemetry) -> BenchmarkReport {
-        let intervals: Vec<f64> = telemetry
-            .intervals
+        const MAX_BENCHMARK_WINDOW: usize = 512;
+        let raw_intervals = if telemetry.intervals.len() > MAX_BENCHMARK_WINDOW {
+            &telemetry.intervals[telemetry.intervals.len() - MAX_BENCHMARK_WINDOW..]
+        } else {
+            &telemetry.intervals[..]
+        };
+        let raw_dwells = if telemetry.dwells_ms.len() > MAX_BENCHMARK_WINDOW {
+            &telemetry.dwells_ms[telemetry.dwells_ms.len() - MAX_BENCHMARK_WINDOW..]
+        } else {
+            &telemetry.dwells_ms[..]
+        };
+        let raw_distances = if telemetry.key_distances.len() > MAX_BENCHMARK_WINDOW {
+            &telemetry.key_distances[telemetry.key_distances.len() - MAX_BENCHMARK_WINDOW..]
+        } else {
+            &telemetry.key_distances[..]
+        };
+        let intervals: Vec<f64> = raw_intervals
             .iter()
             .copied()
             .filter(|v| v.is_finite() && *v > 0.0)
             .collect();
-        let dwells: Vec<f64> = telemetry
-            .dwells_ms
+        let dwells: Vec<f64> = raw_dwells
             .iter()
             .copied()
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -372,15 +386,30 @@ impl IntegrityCritic {
         let b4_action_entropy = shannon_entropy(&telemetry.actions);
         let action_distinct = distinct_action_count(&telemetry.actions);
 
-        let b5_distance_spearman = if telemetry.key_distances.len() == n && n >= 12 {
-            let distinct = {
-                let mut sorted = telemetry.key_distances.clone();
+        // Phase 25 (RT-18): Paired tuple filtering prevents NaN/0 entries from shifting indices.
+        let b5_distance_spearman = if raw_distances.len() == raw_intervals.len() {
+            let paired: Vec<(f64, f64)> = raw_distances
+                .iter()
+                .zip(raw_intervals.iter())
+                .filter_map(|(&dist, &iv)| {
+                    if dist.is_finite() && iv.is_finite() && iv > 0.0 {
+                        Some((dist, iv * 1000.0))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if paired.len() >= 12 {
+                let xs: Vec<f64> = paired.iter().map(|&(d, _)| d).collect();
+                let ys: Vec<f64> = paired.iter().map(|&(_, f)| f).collect();
+                let mut sorted = xs.clone();
                 sorted.sort_by(|a, b| a.total_cmp(b));
                 sorted.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-                sorted.len()
-            };
-            if distinct >= 3 {
-                Some(spearman_correlation(&telemetry.key_distances, &flights_ms))
+                if sorted.len() >= 3 {
+                    Some(spearman_correlation(&xs, &ys))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -388,8 +417,25 @@ impl IntegrityCritic {
             None
         };
 
-        let b5_dwell_flight_corr = if dwells.len() == n && n >= 12 {
-            Some(pearson_correlation(&dwells, &flights_ms))
+        let b5_dwell_flight_corr = if raw_dwells.len() == raw_intervals.len() {
+            let paired: Vec<(f64, f64)> = raw_dwells
+                .iter()
+                .zip(raw_intervals.iter())
+                .filter_map(|(&dw, &iv)| {
+                    if dw.is_finite() && dw >= 0.0 && iv.is_finite() && iv > 0.0 {
+                        Some((dw, iv * 1000.0))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if paired.len() >= 12 {
+                let xs: Vec<f64> = paired.iter().map(|&(d, _)| d).collect();
+                let ys: Vec<f64> = paired.iter().map(|&(_, f)| f).collect();
+                Some(pearson_correlation(&xs, &ys))
+            } else {
+                None
+            }
         } else {
             None
         };

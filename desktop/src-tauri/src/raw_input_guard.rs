@@ -169,6 +169,7 @@ mod win32 {
     const RIDI_DEVICENAME: u32 = 0x20000007;
     const RIDEV_REMOVE: u32 = 0x00000001;
     const RIDEV_INPUTSINK: u32 = 0x00000100;
+    const RIDEV_DEVNOTIFY: u32 = 0x00002000;
     const RIM_TYPEMOUSE: u32 = 0;
     const RIM_TYPEKEYBOARD: u32 = 1;
     const RI_KEY_BREAK: u16 = 1;
@@ -176,6 +177,7 @@ mod win32 {
     const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
     const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
     const WM_NCCREATE: u32 = 0x0081;
+    const WM_INPUT_DEVICE_CHANGE: u32 = 0x00FE;
     const WM_INPUT: u32 = 0x00FF;
     const WM_QUIT: u32 = 0x0012;
     const GWLP_USERDATA: i32 = -21;
@@ -460,13 +462,13 @@ mod win32 {
                     RawInputDevice {
                         usage_page: 0x01,
                         usage: 0x06,
-                        flags: RIDEV_INPUTSINK,
+                        flags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
                         target: hwnd,
                     },
                     RawInputDevice {
                         usage_page: 0x01,
                         usage: 0x02,
-                        flags: RIDEV_INPUTSINK,
+                        flags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
                         target: hwnd,
                     },
                 ];
@@ -540,12 +542,16 @@ mod win32 {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        if message == WM_NCCREATE && l_param != 0 {
-            let create = &*(l_param as *const CreateStructW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.create_params as isize);
-        } else if message == WM_INPUT && l_param != 0 {
-            dispatch_raw_input(hwnd, l_param);
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if message == WM_NCCREATE && l_param != 0 {
+                let create = &*(l_param as *const CreateStructW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.create_params as isize);
+            } else if message == WM_INPUT && l_param != 0 {
+                dispatch_raw_input(hwnd, l_param);
+            } else if message == WM_INPUT_DEVICE_CHANGE {
+                // Handled inside standard GetMessageW loop (RT-08): safe hotplug notification.
+            }
+        }));
         DefWindowProcW(hwnd, message, w_param, l_param)
     }
 

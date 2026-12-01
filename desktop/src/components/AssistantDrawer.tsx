@@ -114,36 +114,61 @@ export function AssistantDrawer({
           >
             <p>{msg.text}</p>
             {msg.proposal &&
-              (msg.proposal.rules.length > 0 || (msg.proposal.behaviorRules?.length ?? 0) > 0) && (
+              (() => {
+                const p = msg.proposal;
+                const removalLabels = [
+                  ...(p.removeRuleKeys ?? []).map((k) => `키 ${k.toUpperCase()}`),
+                  ...(p.removeStateVars ?? []).map((v) => `변수 ${v}`),
+                  ...(p.removeTimerPools ?? []).map((id) => `풀 ${id}`),
+                  ...(p.removeReactionWindows ?? []).map((id) => `반응창 ${id}`),
+                  ...(p.removeBehaviorRules ?? []).map((id) => `규칙 ${id}`),
+                ];
+                const totalChanges =
+                  (p.rules?.length ?? 0) +
+                  (p.behaviorRules?.length ?? 0) +
+                  removalLabels.length;
+                const hasAnyChange =
+                  totalChanges > 0 ||
+                  (p.stateVars?.length ?? 0) > 0 ||
+                  (p.timerPools?.length ?? 0) > 0 ||
+                  (p.reactionWindows?.length ?? 0) > 0;
+                if (!hasAnyChange) return null;
+                return (
                 <div className="mt-2.5 pt-2.5 border-t border-zinc-800 flex flex-col gap-2">
                   <div className="flex flex-col gap-1">
-                    {msg.proposal.rules.map((rule, ruleIndex) => (
+                    {(p.rules ?? []).map((rule, ruleIndex) => (
                       <div
                         key={ruleIndex}
                         className="text-[11px] font-mono text-zinc-100 bg-zinc-900/90 border border-zinc-800 rounded px-2 py-1"
                       >
-                        {formatRuleLabel(rule)}
+                        + {formatRuleLabel(rule)}
                       </div>
                     ))}
-                    {(msg.proposal.behaviorRules?.length ?? 0) > 0 && (
+                    {((p.behaviorRules?.length ?? 0) > 0 ||
+                      (p.stateVars?.length ?? 0) > 0 ||
+                      (p.timerPools?.length ?? 0) > 0 ||
+                      (p.reactionWindows?.length ?? 0) > 0) && (
                       <div className="text-[11px] font-mono text-emerald-300 bg-zinc-900/90 border border-zinc-800 rounded px-2 py-1">
-                        상태 규칙 {msg.proposal.behaviorRules?.length ?? 0}개 · 변수{" "}
-                        {msg.proposal.stateVars?.length ?? 0} · 타이머 풀{" "}
-                        {msg.proposal.timerPools?.length ?? 0} · 반응창{" "}
-                        {msg.proposal.reactionWindows?.length ?? 0}
+                        상태 규칙 {p.behaviorRules?.length ?? 0}개 · 변수{" "}
+                        {p.stateVars?.length ?? 0} · 타이머 풀{" "}
+                        {p.timerPools?.length ?? 0} · 반응창{" "}
+                        {p.reactionWindows?.length ?? 0}
+                      </div>
+                    )}
+                    {removalLabels.length > 0 && (
+                      <div className="text-[11px] font-mono text-rose-300 bg-rose-950/30 border border-rose-900/60 rounded px-2 py-1">
+                        - 제거: {removalLabels.join(", ")}
                       </div>
                     )}
                   </div>
-                  {!msg.proposal.resolved ? (
+                  {!p.resolved ? (
                     <div className="flex gap-2">
                       <button
                         type="button"
                         onClick={() => onApplyProposal(msg.id)}
                         className="flex-1 h-7 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold transition"
                       >
-                        {msg.proposal.rules.length + (msg.proposal.behaviorRules?.length ?? 0) > 1
-                          ? `Apply All (${msg.proposal.rules.length + (msg.proposal.behaviorRules?.length ?? 0)})`
-                          : "Apply"}
+                        {totalChanges > 1 ? `Apply All (${totalChanges})` : "Apply"}
                       </button>
                       <button
                         type="button"
@@ -155,11 +180,12 @@ export function AssistantDrawer({
                     </div>
                   ) : (
                     <span className="text-[11px] text-zinc-500">
-                      {msg.proposal.resolved === "applied" ? "적용됨" : "취소됨"}
+                      {p.resolved === "applied" ? "적용됨" : "취소됨"}
                     </span>
                   )}
                 </div>
-              )}
+                );
+              })()}
           </div>
         ))}
         <div ref={chatEndRef} />

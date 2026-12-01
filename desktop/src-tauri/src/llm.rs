@@ -1,7 +1,8 @@
-//! Natural-language rule assistant with OS keyring API-key storage,
-//! workspace api-key fallback, model selection, string-safe JSON extraction,
-//! multi-rule offline parser, and pre-preview validation.
+//! Natural-language rule assistant with OS keyring API-key storage + workspace fallback,
+//! prompt-cache-friendly fixed system prefix, full keymap snapshot context,
+//! incremental upsert/remove patch merging, multi-rule offline parser, and pre-preview validation.
 
+use crate::project_store::ProjectContextMemory;
 use crate::rules::{
     normalize_key_name, BehaviorEffect, BehaviorGuard, BehaviorRule, InputRule, KeymapConfig,
     PoolFullPolicy, PoolRetriggerPolicy, ReactionWindowDef, RuleTrigger, StateVarDef, TimerPoolDef,
@@ -17,8 +18,32 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 pub const SUPPORTED_MODELS: &[&str] =
     &["gpt-6-luna", "gemini-3-8-flash", "deepseek-v4-1-flash-1017"];
 
+#[cfg(not(test))]
 const KEYRING_SERVICE: &str = "adaptive-runner-desktop";
+#[cfg(test)]
+const KEYRING_SERVICE: &str = "adaptive-runner-desktop-test";
 const KEYRING_USER: &str = "coarena-api-key";
+
+/// Immutable system prompt prefix — kept byte-for-byte stable across turns and projects
+/// so upstream LLM APIs maximize automatic Prompt/Prefix Cache hits.
+pub const STATIC_SYSTEM_PROMPT: &str = "\
+You are the Adaptive Runner incremental rule assistant. Convert the user's game automation GOAL into composable, incremental rule patches without wiping unrelated existing rules.
+
+You have TWO compatible output layers (use BOTH or EITHER as needed — NEVER ask for custom node types or claim something cannot be expressed):
+1. Simple periodic rules: `proposed_rules` = [{\"keys\": [\"KEY\"], \"conditions\": [{\"state_index\": 0, \"operator\": \"gte\", \"value\": 0.5}], \"minimum_interval_seconds\": 0.5, \"refresh_interval_seconds\": 19.0}]
+2. Composable stateful primitives (for cycles, multi-slot timers, relocation, or cancel gates):
+   - `proposed_state_vars`: [{\"name\": \"pos\", \"initial\": 1}]
+   - `proposed_timer_pools`: [{\"id\": \"pool_id\", \"duration_seconds\": 30.0, \"max_slots\": 3, \"on_full\": \"refresh_oldest|drop_oldest|reject\", \"on_retrigger\": \"add_or_full_policy|relocate_keep_expiry|reset_all\"}]
+   - `proposed_reaction_windows`: [{\"id\": \"win_id\", \"duration_seconds\": 5.0, \"cancel_keys\": [\"a\", \"d\"], \"suppress_target_on_cancel\": true}]
+   - `proposed_behavior_rules`: [{\"id\": \"rule_id\", \"priority\": 10, \"trigger\": {\"kind\": \"on_key\", \"key\": \"UP\"} | {\"kind\": \"on_interval\", \"seconds\": 10.0} | {\"kind\": \"on_timer_expire\", \"pool_id\": \"...\"}, \"guards\": [{\"kind\": \"window_closed\", \"window_id\": \"...\"} | {\"kind\": \"window_open\", \"window_id\": \"...\"} | {\"kind\": \"var_compare\", \"var\": \"pos\", \"operator\": \"eq\", \"value\": 1}], \"effects\": [{\"kind\": \"cycle_var\", \"var\": \"pos\", \"min\": 1, \"max\": 3, \"step\": 1} | {\"kind\": \"trigger_pool\", \"pool_id\": \"...\", \"key_by_var\": \"pos\"} | {\"kind\": \"cancel_window\", \"window_id\": \"...\"} | {\"kind\": \"dispatch_keys\", \"keys\": [\"d\"]} | {\"kind\": \"dispatch_random_key\", \"keys\": [\"a\", \"s\", \"d\"]}]}]
+   (Use `dispatch_random_key` whenever the user asks to press ONE random key from a set, instead of creating CycleVar rules!)
+
+INCREMENTAL PATCH RULES (CRITICAL):
+- Treat the project's existing rules as persistent state. Work INCREMENTALLY.
+- NEVER repeat unchanged existing rules in `proposed_*`. Return ONLY newly added or modified items.
+- To MODIFY an existing rule or primitive without touching others, emit its updated object with the same `keys` (for `proposed_rules`), same `name` (for `proposed_state_vars`), or same `id` (for `proposed_timer_pools`, `proposed_reaction_windows`, `proposed_behavior_rules`). The app will upsert in place.
+- To REMOVE an existing item, list its key/name/id in the optional removal arrays: `remove_rule_keys`, `remove_state_vars`, `remove_timer_pools`, `remove_reaction_windows`, `remove_behavior_rules`.
+- Return ONLY valid JSON with `explanation` (Korean, 1-3 sentences), `proposed_rules` (array), and any needed `proposed_*` or `remove_*` arrays.";
 
 #[derive(Debug, Error)]
 pub enum AssistantError {
@@ -35,6 +60,7 @@ pub enum AssistantError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantProposal {
     pub explanation: String,
+    #[serde(default)]
     pub proposed_rules: Vec<InputRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposed_state_vars: Vec<StateVarDef>,
@@ -44,6 +70,16 @@ pub struct AssistantProposal {
     pub proposed_reaction_windows: Vec<ReactionWindowDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposed_behavior_rules: Vec<BehaviorRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_rule_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_state_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_timer_pools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_reaction_windows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_behavior_rules: Vec<String>,
     pub used_remote_llm: bool,
     pub model_used: String,
 }
@@ -70,19 +106,78 @@ struct RawAssistantPayload {
     proposed_reaction_windows: Vec<ReactionWindowDef>,
     #[serde(default)]
     proposed_behavior_rules: Vec<BehaviorRule>,
+    #[serde(default)]
+    remove_rule_keys: Vec<String>,
+    #[serde(default)]
+    remove_state_vars: Vec<String>,
+    #[serde(default)]
+    remove_timer_pools: Vec<String>,
+    #[serde(default)]
+    remove_reaction_windows: Vec<String>,
+    #[serde(default)]
+    remove_behavior_rules: Vec<String>,
+}
+
+fn workspace_api_key_path(workspace: &Path) -> std::path::PathBuf {
+    workspace.join(".adaptive-runner").join("api-key.txt")
+}
+
+fn write_workspace_api_key(workspace: &Path, key: &str) -> Result<(), AssistantError> {
+    let path = workspace_api_key_path(workspace);
+    crate::security_io::write_secure_atomic(&path, key.as_bytes())
+        .map_err(|e| AssistantError::Keyring(e.to_string()))
+}
+
+/// Persists the API key into the OS credential store with readback verification,
+/// automatically falling back to the workspace `.adaptive-runner/api-key.txt` file
+/// when the OS keyring is unavailable or returns a non-persistent backend.
+pub fn save_api_key_with_workspace(
+    api_key: &str,
+    workspace: Option<&Path>,
+) -> Result<&'static str, AssistantError> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+            let _ = entry.delete_credential();
+        }
+        if let Some(ws) = workspace {
+            let _ = fs::remove_file(workspace_api_key_path(ws));
+        }
+        return Ok("none");
+    }
+
+    let keyring_error = match keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+        Ok(entry) => match entry.set_password(trimmed) {
+            Ok(()) => {
+                // Verify readback via a fresh Entry so non-persistent mock backends are caught.
+                let readback_ok = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+                    .ok()
+                    .and_then(|check| check.get_password().ok())
+                    .map(|val| val.trim() == trimmed)
+                    .unwrap_or(false);
+                if readback_ok {
+                    if let Some(ws) = workspace {
+                        let _ = fs::remove_file(workspace_api_key_path(ws));
+                    }
+                    return Ok("keyring");
+                }
+                "OS keyring did not persist credential on readback".to_string()
+            }
+            Err(err) => err.to_string(),
+        },
+        Err(err) => err.to_string(),
+    };
+
+    if let Some(ws) = workspace {
+        write_workspace_api_key(ws, trimmed)?;
+        return Ok("workspace_file");
+    }
+
+    Err(AssistantError::Keyring(keyring_error))
 }
 
 pub fn save_api_key(api_key: &str) -> Result<(), AssistantError> {
-    let trimmed = api_key.trim();
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|e| AssistantError::Keyring(e.to_string()))?;
-    if trimmed.is_empty() {
-        let _ = entry.delete_credential();
-        return Ok(());
-    }
-    entry
-        .set_password(trimmed)
-        .map_err(|e| AssistantError::Keyring(e.to_string()))
+    save_api_key_with_workspace(api_key, None).map(|_| ())
 }
 
 pub fn load_api_key() -> Option<String> {
@@ -105,7 +200,7 @@ pub fn load_api_key_with_workspace(workspace: Option<&Path>) -> Option<(String, 
         }
     }
     if let Some(ws) = workspace {
-        let file_path = ws.join(".adaptive-runner").join("api-key.txt");
+        let file_path = workspace_api_key_path(ws);
         if let Ok(raw) = fs::read_to_string(file_path) {
             let trimmed = raw.trim().to_string();
             if !trimmed.is_empty() {
@@ -165,6 +260,109 @@ pub fn extract_json_object(text: &str) -> Result<&str, AssistantError> {
     Err(AssistantError::Parse("unterminated JSON object".into()))
 }
 
+/// Applies an `AssistantProposal` incrementally onto `active_keymap`:
+/// 1) Removes explicitly listed keys/names/ids.
+/// 2) Upserts rules & stateful primitives in place (updating matching keys/names/ids
+///    and appending new ones without wiping unrelated existing rules).
+/// 3) Validates the resulting keymap cleanly before returning.
+pub fn apply_proposal_to_keymap(
+    active_keymap: &KeymapConfig,
+    proposal: &AssistantProposal,
+) -> Result<KeymapConfig, AssistantError> {
+    let mut candidate = active_keymap.clone();
+
+    if !proposal.remove_rule_keys.is_empty() {
+        let remove_set: Vec<String> = proposal
+            .remove_rule_keys
+            .iter()
+            .filter_map(|k| normalize_key_name(k).ok())
+            .collect();
+        candidate.input_rules.retain(|rule| {
+            !rule.keys.iter().any(|rk| {
+                normalize_key_name(rk)
+                    .map(|nk| remove_set.contains(&nk))
+                    .unwrap_or(false)
+            })
+        });
+    }
+    if !proposal.remove_state_vars.is_empty() {
+        candidate
+            .state_vars
+            .retain(|sv| !proposal.remove_state_vars.iter().any(|n| n == &sv.name));
+    }
+    if !proposal.remove_timer_pools.is_empty() {
+        candidate
+            .timer_pools
+            .retain(|tp| !proposal.remove_timer_pools.iter().any(|id| id == &tp.id));
+    }
+    if !proposal.remove_reaction_windows.is_empty() {
+        candidate
+            .reaction_windows
+            .retain(|rw| !proposal.remove_reaction_windows.iter().any(|id| id == &rw.id));
+    }
+    if !proposal.remove_behavior_rules.is_empty() {
+        candidate
+            .behavior_rules
+            .retain(|br| !proposal.remove_behavior_rules.iter().any(|id| id == &br.id));
+    }
+
+    for mut rule in proposal.proposed_rules.clone() {
+        rule.normalize_and_validate()
+            .map_err(|e| AssistantError::Validation(e.to_string()))?;
+        if let Some(existing) = candidate
+            .input_rules
+            .iter_mut()
+            .find(|r| r.keys == rule.keys && r.conditions == rule.conditions)
+        {
+            *existing = rule;
+        } else {
+            candidate.input_rules.push(rule);
+        }
+    }
+
+    for sv in &proposal.proposed_state_vars {
+        if let Some(existing) = candidate.state_vars.iter_mut().find(|v| v.name == sv.name) {
+            *existing = sv.clone();
+        } else {
+            candidate.state_vars.push(sv.clone());
+        }
+    }
+
+    for tp in &proposal.proposed_timer_pools {
+        if let Some(existing) = candidate.timer_pools.iter_mut().find(|p| p.id == tp.id) {
+            *existing = tp.clone();
+        } else {
+            candidate.timer_pools.push(tp.clone());
+        }
+    }
+
+    for rw in &proposal.proposed_reaction_windows {
+        if let Some(existing) = candidate
+            .reaction_windows
+            .iter_mut()
+            .find(|w| w.id == rw.id)
+        {
+            *existing = rw.clone();
+        } else {
+            candidate.reaction_windows.push(rw.clone());
+        }
+    }
+
+    for br in &proposal.proposed_behavior_rules {
+        if let Some(existing) = candidate.behavior_rules.iter_mut().find(|r| r.id == br.id) {
+            *existing = br.clone();
+        } else {
+            candidate.behavior_rules.push(br.clone());
+        }
+    }
+
+    candidate
+        .normalize_and_validate_studio_lanes()
+        .map_err(|e| AssistantError::Validation(e.to_string()))?;
+
+    Ok(candidate)
+}
+
 pub fn parse_and_validate_response(
     raw_text: &str,
     active_keymap: &KeymapConfig,
@@ -183,40 +381,37 @@ pub fn parse_and_validate_response_with_model(
     let parsed: RawAssistantPayload =
         serde_json::from_str(json_slice).map_err(|e| AssistantError::Parse(e.to_string()))?;
 
-    let mut candidate = active_keymap.clone();
+    if parsed.proposed_rules.len() > 64 || parsed.proposed_behavior_rules.len() > 64 {
+        return Err(AssistantError::Validation(
+            "proposal exceeds maximum 64 rules per patch".into(),
+        ));
+    }
     let mut normalized_rules = Vec::with_capacity(parsed.proposed_rules.len());
     for mut rule in parsed.proposed_rules {
         rule.normalize_and_validate()
             .map_err(|e| AssistantError::Validation(e.to_string()))?;
         normalized_rules.push(rule);
     }
-    candidate.input_rules.extend(normalized_rules.clone());
-    candidate
-        .state_vars
-        .extend(parsed.proposed_state_vars.clone());
-    candidate
-        .timer_pools
-        .extend(parsed.proposed_timer_pools.clone());
-    candidate
-        .reaction_windows
-        .extend(parsed.proposed_reaction_windows.clone());
-    candidate
-        .behavior_rules
-        .extend(parsed.proposed_behavior_rules.clone());
-    candidate
-        .normalize_and_validate_studio_lanes()
-        .map_err(|e| AssistantError::Validation(e.to_string()))?;
 
-    Ok(AssistantProposal {
+    let proposal = AssistantProposal {
         explanation: parsed.explanation,
         proposed_rules: normalized_rules,
         proposed_state_vars: parsed.proposed_state_vars,
         proposed_timer_pools: parsed.proposed_timer_pools,
         proposed_reaction_windows: parsed.proposed_reaction_windows,
         proposed_behavior_rules: parsed.proposed_behavior_rules,
+        remove_rule_keys: parsed.remove_rule_keys,
+        remove_state_vars: parsed.remove_state_vars,
+        remove_timer_pools: parsed.remove_timer_pools,
+        remove_reaction_windows: parsed.remove_reaction_windows,
+        remove_behavior_rules: parsed.remove_behavior_rules,
         used_remote_llm,
         model_used: model_used.to_string(),
-    })
+    };
+
+    // Dry-run incremental merge + validation before presenting preview.
+    let _ = apply_proposal_to_keymap(active_keymap, &proposal)?;
+    Ok(proposal)
 }
 
 fn detect_key_in_clause(clause: &str) -> Option<String> {
@@ -280,7 +475,7 @@ pub fn propose_rules_offline(
     let mut timer_pools = Vec::new();
     let mut reaction_windows = Vec::new();
     let mut behavior_rules = Vec::new();
-    let mut candidate = active_keymap.clone();
+    let mut remove_rule_keys = Vec::new();
 
     let has_cycle = prompt.contains("순환") || prompt.contains("1-2-3");
     let has_pool =
@@ -360,7 +555,7 @@ pub fn propose_rules_offline(
             parts.push(format!("D 3슬롯 풀({dur}초, 최선입 갱신)"));
         }
         if has_relocate {
-            let dur = if prompt.contains("1분") { 60.0 } else { 60.0 };
+            let dur = 60.0;
             timer_pools.push(TimerPoolDef {
                 id: "relocate_pool".into(),
                 duration_seconds: dur,
@@ -380,15 +575,18 @@ pub fn propose_rules_offline(
             });
             parts.push(format!("2키 위치이전 타이머({dur}초 만료유지)"));
         }
-        candidate.state_vars.extend(state_vars.clone());
-        candidate.timer_pools.extend(timer_pools.clone());
-        candidate.reaction_windows.extend(reaction_windows.clone());
-        candidate.behavior_rules.extend(behavior_rules.clone());
     } else {
         for clause in targets {
+            let wants_remove =
+                clause.contains("삭제") || clause.contains("제거") || clause.contains("빼");
             let raw_key = detect_key_in_clause(clause).unwrap_or_else(|| "d".into());
             let key = normalize_key_name(&raw_key)
                 .map_err(|e| AssistantError::Validation(e.to_string()))?;
+            if wants_remove {
+                parts.push(format!("{} 제거", key.to_uppercase()));
+                remove_rule_keys.push(key);
+                continue;
+            }
             let refresh = extract_number_before(clause, "초마다")
                 .or_else(|| extract_number_before(clause, "초 마다"))
                 .or_else(|| extract_number_before(clause, "초"));
@@ -403,7 +601,6 @@ pub fn propose_rules_offline(
                 minimum_interval_seconds: safe_min,
                 refresh_interval_seconds: refresh,
             };
-            candidate.input_rules.push(rule.clone());
             if let Some(r) = refresh {
                 parts.push(format!("{} ({}초마다)", key.to_uppercase(), r));
             } else {
@@ -413,33 +610,82 @@ pub fn propose_rules_offline(
         }
     }
 
-    candidate
-        .normalize_and_validate_studio_lanes()
-        .map_err(|e| AssistantError::Validation(e.to_string()))?;
-
     let explanation = format!(
         "오프라인 파서로 {}개 항목을 준비했습니다: {}",
-        rules.len() + behavior_rules.len(),
+        rules.len() + behavior_rules.len() + remove_rule_keys.len(),
         parts.join(", ")
     );
 
-    Ok(AssistantProposal {
+    let proposal = AssistantProposal {
         explanation,
         proposed_rules: rules,
         proposed_state_vars: state_vars,
         proposed_timer_pools: timer_pools,
         proposed_reaction_windows: reaction_windows,
         proposed_behavior_rules: behavior_rules,
+        remove_rule_keys,
+        remove_state_vars: vec![],
+        remove_timer_pools: vec![],
+        remove_reaction_windows: vec![],
+        remove_behavior_rules: vec![],
         used_remote_llm: false,
         model_used: "offline-parser".to_string(),
-    })
+    };
+
+    let _ = apply_proposal_to_keymap(active_keymap, &proposal)?;
+    Ok(proposal)
+}
+
+/// Builds the dynamic per-project context message kept separate from `STATIC_SYSTEM_PROMPT`
+/// so the fixed system prefix remains cacheable while the LLM still sees all active rules
+/// and rolling project memory.
+pub fn build_project_context_block(
+    active_keymap: &KeymapConfig,
+    context_memory: Option<&ProjectContextMemory>,
+) -> String {
+    let available_keys: Vec<&str> = active_keymap
+        .action_keys
+        .values()
+        .chain(active_keymap.noise_keys.iter())
+        .map(String::as_str)
+        .collect();
+
+    let active_snapshot = serde_json::json!({
+        "available_keys": available_keys,
+        "input_rules": active_keymap.input_rules,
+        "state_vars": active_keymap.state_vars,
+        "timer_pools": active_keymap.timer_pools,
+        "reaction_windows": active_keymap.reaction_windows,
+        "behavior_rules": active_keymap.behavior_rules,
+    });
+
+    let mut sections = Vec::new();
+    if let Some(mem) = context_memory {
+        if !mem.domain_notes.is_empty() {
+            sections.push(format!(
+                "[Project Notes]\n{}",
+                mem.domain_notes.join("\n")
+            ));
+        }
+        if !mem.rolling_summary.trim().is_empty() {
+            sections.push(format!(
+                "[Earlier Conversation Summary]\n{}",
+                mem.rolling_summary.trim()
+            ));
+        }
+    }
+    sections.push(format!(
+        "[Current Active Project Rules Snapshot — do NOT repeat unchanged items]\n{}",
+        serde_json::to_string(&active_snapshot).unwrap_or_else(|_| "{}".into())
+    ));
+    sections.join("\n\n")
 }
 
 pub fn propose_rules(
     prompt: &str,
     active_keymap: &KeymapConfig,
 ) -> Result<AssistantProposal, AssistantError> {
-    propose_rules_with_options(prompt, active_keymap, None, None, &[])
+    propose_rules_with_context(prompt, active_keymap, None, None, &[], None)
 }
 
 pub fn propose_rules_with_options(
@@ -449,50 +695,47 @@ pub fn propose_rules_with_options(
     workspace: Option<&Path>,
     recent_history: &[(String, String)],
 ) -> Result<AssistantProposal, AssistantError> {
+    propose_rules_with_context(prompt, active_keymap, model, workspace, recent_history, None)
+}
+
+pub fn propose_rules_with_context(
+    prompt: &str,
+    active_keymap: &KeymapConfig,
+    model: Option<&str>,
+    workspace: Option<&Path>,
+    recent_history: &[(String, String)],
+    context_memory: Option<&ProjectContextMemory>,
+) -> Result<AssistantProposal, AssistantError> {
     let Some((api_key, _source)) = load_api_key_with_workspace(workspace) else {
         return propose_rules_offline(prompt, active_keymap);
     };
 
     let selected_model = model
         .map(str::trim)
-        .filter(|m| !m.is_empty())
+        .filter(|m| SUPPORTED_MODELS.contains(m))
         .unwrap_or(DEFAULT_MODEL);
 
-    let available_keys: Vec<&str> = active_keymap
-        .action_keys
-        .values()
-        .chain(active_keymap.noise_keys.iter())
-        .map(String::as_str)
-        .collect();
+    let mut messages = vec![serde_json::json!({
+        "role": "system",
+        "content": STATIC_SYSTEM_PROMPT,
+    })];
 
-    let system_prompt = format!(
-        "You are the Adaptive Runner rule assistant. Convert the user's game automation GOAL into composable rules.\n\
-        Available keys: {:?}\n\
-        Existing active rules: {}\n\
-        You have TWO compatible output layers (use BOTH or EITHER as needed — NEVER ask for custom node types or claim something cannot be expressed):\n\
-        1. Simple periodic rules: `proposed_rules` = [{{\"keys\": [\"KEY\"], \"conditions\": [{{\"state_index\": 0, \"operator\": \"gte\", \"value\": 0.5}}], \"minimum_interval_seconds\": 0.5, \"refresh_interval_seconds\": 19.0}}]\n\
-        2. Composable stateful primitives (for cycles, multi-slot timers, relocation, or cancel gates):\n\
-           - `proposed_state_vars`: [{{\"name\": \"pos\", \"initial\": 1}}]\n\
-           - `proposed_timer_pools`: [{{\"id\": \"pool_id\", \"duration_seconds\": 30.0, \"max_slots\": 3, \"on_full\": \"refresh_oldest|drop_oldest|reject\", \"on_retrigger\": \"add_or_full_policy|relocate_keep_expiry|reset_all\"}}]\n\
-           - `proposed_reaction_windows`: [{{\"id\": \"win_id\", \"duration_seconds\": 5.0, \"cancel_keys\": [\"a\", \"d\"], \"suppress_target_on_cancel\": true}}]\n\
-           - `proposed_behavior_rules`: [{{\"id\": \"rule_id\", \"priority\": 10, \"trigger\": {{\"kind\": \"on_key\", \"key\": \"UP\"}} | {{\"kind\": \"on_interval\", \"seconds\": 10.0}} | {{\"kind\": \"on_timer_expire\", \"pool_id\": \"...\"}}, \"guards\": [{{\"kind\": \"window_closed\", \"window_id\": \"...\"}} | {{\"kind\": \"window_open\", \"window_id\": \"...\"}} | {{\"kind\": \"var_compare\", \"var\": \"pos\", \"operator\": \"eq\", \"value\": 1}}], \"effects\": [{{\"kind\": \"cycle_var\", \"var\": \"pos\", \"min\": 1, \"max\": 3, \"step\": 1}} | {{\"kind\": \"trigger_pool\", \"pool_id\": \"...\", \"key_by_var\": \"pos\"}} | {{\"kind\": \"cancel_window\", \"window_id\": \"...\"}} | {{\"kind\": \"dispatch_keys\", \"keys\": [\"d\"]}}]}}]\n\
-        Return ONLY valid JSON with `explanation` (Korean, 1-3 sentences), `proposed_rules` (array), and any needed `proposed_state_vars`, `proposed_timer_pools`, `proposed_reaction_windows`, `proposed_behavior_rules`.",
-        available_keys,
-        serde_json::to_string(&active_keymap.input_rules).unwrap_or_else(|_| "[]".into()),
-    );
-
-    let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
-    for (role, content) in recent_history.iter().rev().take(6).rev() {
+    for (role, content) in recent_history.iter().rev().take(8).rev() {
         if !content.trim().is_empty() && (role == "user" || role == "assistant") {
             messages.push(serde_json::json!({ "role": role, "content": content }));
         }
     }
-    messages.push(serde_json::json!({ "role": "user", "content": prompt }));
+
+    let project_context = build_project_context_block(active_keymap, context_memory);
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": format!("{project_context}\n\n[User Request]\n{prompt}"),
+    }));
 
     let body = serde_json::json!({
         "model": selected_model,
         "temperature": 0.1,
-        "max_tokens": 1200,
+        "max_tokens": 1400,
         "messages": messages,
     });
 
@@ -557,6 +800,7 @@ fn extract_number_after(text: &str, marker: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn extract_json_survives_unmatched_brace_inside_string() {
@@ -600,5 +844,68 @@ mod tests {
         assert_eq!(proposal.proposed_timer_pools.len(), 2);
         assert_eq!(proposal.proposed_reaction_windows.len(), 1);
         assert!(proposal.proposed_behavior_rules.len() >= 5);
+    }
+
+    #[test]
+    fn incremental_patch_upserts_and_removes_without_wiping_unrelated_rules() {
+        let mut km = KeymapConfig::default();
+        km.input_rules = vec![
+            InputRule {
+                keys: vec!["d".into()],
+                conditions: vec![],
+                minimum_interval_seconds: 0.5,
+                refresh_interval_seconds: Some(19.0),
+            },
+            InputRule {
+                keys: vec!["UP".into()],
+                conditions: vec![],
+                minimum_interval_seconds: 0.5,
+                refresh_interval_seconds: Some(2.0),
+            },
+        ];
+
+        let raw = r#"{
+            "explanation": "D키 주기를 15초로 갱신하고 UP 규칙은 제거했습니다.",
+            "proposed_rules": [{"keys": ["d"], "minimum_interval_seconds": 0.5, "refresh_interval_seconds": 15.0}],
+            "remove_rule_keys": ["UP"]
+        }"#;
+        let proposal = parse_and_validate_response(raw, &km, true).unwrap();
+        let merged = apply_proposal_to_keymap(&km, &proposal).unwrap();
+        assert_eq!(merged.input_rules.len(), 1);
+        assert_eq!(merged.input_rules[0].keys, vec!["d"]);
+        assert_eq!(merged.input_rules[0].refresh_interval_seconds, Some(15.0));
+    }
+
+    #[test]
+    fn project_context_block_includes_all_stateful_primitives_and_memory() {
+        let mut km = KeymapConfig::default();
+        km.state_vars.push(StateVarDef {
+            name: "pos".into(),
+            initial: 1.0,
+        });
+        let mem = ProjectContextMemory {
+            rolling_summary: "- U: 보스전 3슬롯 루틴".into(),
+            summarized_turn_count: 2,
+            domain_notes: vec!["D=설치기".into()],
+        };
+        let block = build_project_context_block(&km, Some(&mem));
+        assert!(block.contains("\"state_vars\""));
+        assert!(block.contains("\"pos\""));
+        assert!(block.contains("보스전 3슬롯 루틴"));
+        assert!(block.contains("D=설치기"));
+    }
+
+    #[test]
+    fn save_api_key_with_workspace_persists_and_clears_via_fallback() {
+        let dir = TempDir::new().unwrap();
+        let source = save_api_key_with_workspace("coa_test_secret_123", Some(dir.path())).unwrap();
+        assert!(source == "keyring" || source == "workspace_file");
+        if env::var("ADAPTIVE_RUNNER_API_KEY").ok().filter(|v| !v.trim().is_empty()).is_none() {
+            let loaded = load_api_key_with_workspace(Some(dir.path()));
+            assert_eq!(loaded.map(|(k, _)| k).as_deref(), Some("coa_test_secret_123"));
+        }
+        let cleared = save_api_key_with_workspace("", Some(dir.path())).unwrap();
+        assert_eq!(cleared, "none");
+        assert!(!workspace_api_key_path(dir.path()).exists());
     }
 }

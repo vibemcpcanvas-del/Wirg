@@ -1,0 +1,259 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Adaptive Runner v3.3 Hub Control Plane API",
+    "version": "3.3.0",
+    "description": "Single-source Resource-Oriented Control Plane contract separating Hub, Collector (background human learning), Runner (automation execution), Motor (Phase A/B policy), and Calibration (offline ISOC/FiLM/LoRA governance)."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "description": "Local loopback Control Plane (per-boot Bearer token + Host validation)",
+      "variables": {
+        "port": {
+          "default": "18420"
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/hub/health": {
+      "get": {
+        "operationId": "hub_health",
+        "tags": ["Hub"],
+        "summary": "Aggregate health and independent lifecycle status of all 5 modules",
+        "responses": {
+          "200": {
+            "description": "Hub health snapshot returned successfully",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HubHealthResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/collector/start": {
+      "post": {
+        "operationId": "collector_start",
+        "tags": ["Collector"],
+        "summary": "Enable background verified-human habit collection independently of Runner",
+        "responses": {
+          "200": {
+            "description": "Collector started independently of Runner",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CollectorStatusResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/collector/pause": {
+      "post": {
+        "operationId": "collector_pause",
+        "tags": ["Collector"],
+        "summary": "Pause background habit collection without affecting Runner",
+        "responses": {
+          "200": {
+            "description": "Collector paused cleanly",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CollectorStatusResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/collector/status": {
+      "get": {
+        "operationId": "collector_status",
+        "tags": ["Collector"],
+        "summary": "Retrieve verified-human sample counts and ProvenanceBarrier gate telemetry",
+        "responses": {
+          "200": {
+            "description": "Collector status snapshot",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CollectorStatusResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runner/arm": {
+      "post": {
+        "operationId": "start_runner",
+        "tags": ["Runner"],
+        "summary": "Arm automation runner (automatically blocks Collector via ProvenanceBarrier)",
+        "responses": {
+          "200": { "description": "Runner armed" },
+          "400": {
+            "description": "Precondition failed (e.g., target window not confirmed)",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runner/disarm": {
+      "post": {
+        "operationId": "pause_runner",
+        "tags": ["Runner"],
+        "summary": "Disarm automation runner and transition ProvenanceBarrier to Draining/Cooldown",
+        "responses": {
+          "200": { "description": "Runner disarmed" }
+        }
+      }
+    },
+    "/v1/motor/policy": {
+      "get": {
+        "operationId": "get_motor_policy_stats",
+        "tags": ["Motor"],
+        "summary": "Read-only observability metrics for FailSafeMotorPolicy and circuit breaker",
+        "responses": {
+          "200": {
+            "description": "Motor observability metrics",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PolicyObservabilityStats" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/calibration/promote": {
+      "post": {
+        "operationId": "promote_calibration_artifact",
+        "tags": ["Calibration"],
+        "summary": "Atomically promote verified .arprof2 / .armtpp artifact with Protected DACL and .prev rollback",
+        "responses": {
+          "200": { "description": "Artifact promoted atomically" },
+          "400": {
+            "description": "SHA-256 verification or gate check failed",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "ProblemDetails": {
+        "type": "object",
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": { "type": "string" },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+          "detail": { "type": ["string", "null"] },
+          "instance": { "type": ["string", "null"] }
+        }
+      },
+      "ProvenanceStats": {
+        "type": "object",
+        "required": [
+          "admitted_human_events",
+          "rejected_synthetic_software",
+          "rejected_synthetic_hid",
+          "rejected_during_armed_or_cooldown",
+          "digraph_gaps_marked"
+        ],
+        "properties": {
+          "admitted_human_events": { "type": "integer" },
+          "rejected_synthetic_software": { "type": "integer" },
+          "rejected_synthetic_hid": { "type": "integer" },
+          "rejected_during_armed_or_cooldown": { "type": "integer" },
+          "digraph_gaps_marked": { "type": "integer" }
+        }
+      },
+      "CollectorStatusResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "state",
+          "gate_state",
+          "keyboard_samples",
+          "mouse_samples",
+          "convergence_progress",
+          "provenance_stats"
+        ],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "state": { "type": "string" },
+          "gate_state": {
+            "type": "string",
+            "enum": ["armed", "draining", "disarmed_clean", "human_collectable"]
+          },
+          "keyboard_samples": { "type": "integer" },
+          "mouse_samples": { "type": "integer" },
+          "convergence_progress": { "type": "number" },
+          "provenance_stats": { "$ref": "#/components/schemas/ProvenanceStats" }
+        }
+      },
+      "PolicyObservabilityStats": {
+        "type": "object",
+        "required": [
+          "neural_calls",
+          "fallback_calls",
+          "circuit_breaker_trips",
+          "last_latency_us",
+          "circuit_open"
+        ],
+        "properties": {
+          "neural_calls": { "type": "integer" },
+          "fallback_calls": { "type": "integer" },
+          "circuit_breaker_trips": { "type": "integer" },
+          "last_latency_us": { "type": "integer" },
+          "circuit_open": { "type": "boolean" }
+        }
+      },
+      "HubModuleSummary": {
+        "type": "object",
+        "required": ["name", "status", "independent_lifecycle"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": { "type": "string" },
+          "independent_lifecycle": { "type": "boolean" }
+        }
+      },
+      "HubHealthResponse": {
+        "type": "object",
+        "required": ["version", "runner_armed", "collector_enabled", "motor_stats", "modules"],
+        "properties": {
+          "version": { "type": "string" },
+          "runner_armed": { "type": "boolean" },
+          "collector_enabled": { "type": "boolean" },
+          "motor_stats": { "$ref": "#/components/schemas/PolicyObservabilityStats" },
+          "modules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/HubModuleSummary" }
+          }
+        }
+      }
+    }
+  }
+}

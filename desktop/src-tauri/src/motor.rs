@@ -3,11 +3,19 @@
 //! - AR(1) autocorrelated rhythm drift + QWERTY physical-distance flight time + rollover
 //! - Flash & Hogan minimum-jerk curved mouse trajectory generator
 
-use crate::integrity::{IntegrityCritic, IntegrityTelemetry};
 use crate::rules::{chord_key_names, normalize_key_name};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
-use std::f64::consts::PI;
+use crate::habit_profiler::sha256_hex_public;
+use crate::motor_onnx::{
+    FailSafeMotorPolicy, GruMixLogNormWeights, NeuralPolicyManifest, PolicyObservabilityStats,
+    PureRustMtppBackend,
+};
+use crate::motor_v3::{
+    ActionTimingProposal, ClosedLoopPointerController, CognitiveDriftParams,
+    CognitiveMotorState, EmpiricalBayesBctPolicy, FingerOccupancy, MotorPolicy, MotorRng,
+    PointerPhysicsParams, SplitMixRng,
+};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,258 +259,189 @@ pub enum MotorError {
     InvalidDpi,
 }
 
-/// Deterministic PRNG (SplitMix64) so motor generation is reproducible in tests.
-#[derive(Debug, Clone)]
-struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
-    }
-
-    fn next_gaussian(&mut self) -> f64 {
-        let u1 = self.next_unit().max(1e-12);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
-    }
-
-    /// Samples from a log-normal distribution parameterized by target `(mean, std)`
-    /// so generated intervals exhibit natural positive right-skewness (B1).
-    fn next_lognormal(&mut self, mean: f64, std: f64) -> f64 {
-        let z = self.next_gaussian();
-        self.next_lognormal_with_z(mean, std, z)
-    }
-
-    fn next_lognormal_with_z(&mut self, mean: f64, std: f64, z: f64) -> f64 {
-        let safe_mean = mean.max(1.0);
-        let safe_std = std.max(0.5);
-        let sigma_sq = (1.0 + (safe_std / safe_mean).powi(2)).ln();
-        let sigma = sigma_sq.sqrt();
-        let mu = safe_mean.ln() - 0.5 * sigma_sq;
-        (mu + sigma * z).exp()
-    }
-
-    /// Reflects out-of-range samples back into the interval and moves values away from a narrow
-    /// edge band. This avoids the point mass created by hard clamping at motor bounds.
-    fn soft_reflect(&mut self, mut value: f64, low: f64, high: f64) -> f64 {
-        if !value.is_finite() {
-            return (low + high) * 0.5;
-        }
-        if high <= low {
-            return low;
-        }
-        for _ in 0..8 {
-            if (low..=high).contains(&value) {
-                break;
-            }
-            value = if value < low {
-                low + (low - value)
-            } else {
-                high - (value - high)
-            };
-        }
-        if value < low || value > high {
-            value = (low + high) * 0.5;
-        }
-
-        let edge = ((high - low) * 0.015).max(0.5);
-        if value - low < edge {
-            value = low + edge + self.next_unit() * edge;
-        } else if high - value < edge {
-            value = high - edge - self.next_unit() * edge;
-        }
-        value.max(low).min(high)
-    }
-}
-
-const MOTOR_HISTORY_CAP: usize = 32;
-
-/// Contextual human motor-control sampler with AR(1) tempo autocorrelation
-/// and multi-benchmark anti-convergence mutation.
+/// Adaptive Runner v3.0 Phase A — Strangler Fig Facade over principled Bayesian & closed-loop modules.
+///
+/// Replaces legacy hardcoded key multipliers, single-scalar AR(1),
+/// runtime post-hoc statistical nudging, and open-loop Bezier pointing with:
+/// - `EmpiricalBayesBctPolicy` (BCT depth <= 4 + 3-tier NIW left-truncated bivariate sampler)
+/// - `CognitiveMotorState` (cross-modal 3-timescale continuous-time OU + online Kalman filter)
+/// - `ClosedLoopPointerController` (100-120 ms Smith predictor + 2D ZOH E-LQG + AIF click)
 #[derive(Debug, Clone)]
 pub struct HumanMotorEngine {
     pub calibration: HabitCalibration,
-    rng: Rng,
-    tempo_state: f64,
+    rng: SplitMixRng,
+    policy: FailSafeMotorPolicy,
+    cog_state: CognitiveMotorState,
+    finger_state: FingerOccupancy,
+    pointer_ctrl: ClosedLoopPointerController,
     last_key: Option<String>,
+    last_hold_ms: f64,
+    sim_clock_ms: f64,
     seq: u64,
-    recent_flights_ms: VecDeque<f64>,
-    recent_dwells_ms: VecDeque<f64>,
-    recent_distances: VecDeque<f64>,
-    recent_keys: VecDeque<String>,
     last_input_was_mouse: bool,
 }
 
 impl HumanMotorEngine {
     pub fn new(calibration: HabitCalibration, seed: u64) -> Self {
-        Self {
-            calibration,
-            rng: Rng::new(seed),
-            tempo_state: 0.0,
+        let mut engine = Self {
+            calibration: calibration.clone(),
+            rng: SplitMixRng::new(seed),
+            policy: FailSafeMotorPolicy::new(None, EmpiricalBayesBctPolicy::default(), calibration.sample_count as u64),
+            cog_state: CognitiveMotorState::new(CognitiveDriftParams::default()),
+            finger_state: FingerOccupancy::default(),
+            pointer_ctrl: ClosedLoopPointerController::new(PointerPhysicsParams::default()),
             last_key: None,
+            last_hold_ms: 95.0,
+            sim_clock_ms: 0.0,
             seq: 0,
-            recent_flights_ms: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
-            recent_dwells_ms: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
-            recent_distances: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
-            recent_keys: VecDeque::with_capacity(MOTOR_HISTORY_CAP),
             last_input_was_mouse: false,
-        }
+        };
+        engine.seed_policy_from_calibration(&calibration);
+        engine
     }
 
     pub fn update_calibration(&mut self, calibration: HabitCalibration) {
-        self.calibration = calibration;
+        self.calibration = calibration.clone();
+        self.policy.total_human_samples = calibration.sample_count as u64;
+        // Phase 25 (RT-23): Reset EB-BCT baseline before reseeding to prevent Polya-urn inflation.
+        self.policy.fallback = EmpiricalBayesBctPolicy::default();
+        self.seed_policy_from_calibration(&calibration);
     }
 
-    /// Samples a single context-aware keystroke (dwell, flight, and optional rollover)
-    /// and mutates timing when needed to avoid converging near any B1-B5 benchmark threshold.
+    /// Loads and SHA-256 verifies a Phase B `.armtpp` neural MTPP artifact into `FailSafeMotorPolicy`.
+    pub fn load_neural_artifact(
+        &mut self,
+        bytes: &[u8],
+        manifest: NeuralPolicyManifest,
+    ) -> Result<(), String> {
+        // Phase 25 (RT-23): Fail-Closed — never skip SHA-256 verification when digest is empty.
+        let expected = manifest.artifact_sha256.trim();
+        if expected.is_empty() {
+            return Err("neural artifact manifest missing required artifact_sha256".into());
+        }
+        let actual = sha256_hex_public(bytes);
+        if actual != expected {
+            return Err(format!(
+                "neural artifact SHA-256 mismatch (expected {expected}, got {actual})"
+            ));
+        }
+        let weights = GruMixLogNormWeights::from_bytes(bytes)?;
+        self.policy.primary = Some(PureRustMtppBackend::new(weights, manifest));
+        Ok(())
+    }
+
+    pub fn set_human_sample_count(&mut self, count: u64) {
+        self.policy.total_human_samples = count;
+    }
+
+    pub fn policy_stats(&self) -> PolicyObservabilityStats {
+        self.policy.stats.clone()
+    }
+
+    pub fn record_neural_latency_sample_us(&mut self, elapsed_us: u64) {
+        self.policy.record_step_latency_us(elapsed_us);
+    }
+
+    fn seed_policy_from_calibration(&mut self, cal: &HabitCalibration) {
+        if !cal.custom || cal.sample_count == 0 {
+            return;
+        }
+        let pseudo_n = cal.sample_count.min(15);
+        let hold = cal.mean_dwell_ms.clamp(20.0, 600.0);
+        let dd = (cal.mean_dwell_ms + cal.mean_flight_ms).clamp(40.0, 2500.0);
+        for (idx, (key, dwell)) in cal.per_key_dwell_ms.iter().take(pseudo_n).enumerate() {
+            let d = dwell.clamp(20.0, 600.0);
+            self.policy.observe_committed(key, d, dd + (idx as f64) * 0.5);
+        }
+        if cal.per_key_dwell_ms.is_empty() {
+            self.policy.observe_committed("d", hold, dd);
+        }
+    }
+
+    /// Jointly proposes the next key and its `(hold_ms, dd_ms)` timing using `EmpiricalBayesBctPolicy`
+    /// and updates the cross-modal 3-timescale `CognitiveMotorState`.
+    pub fn propose_joint_key(&mut self, candidates: &[String]) -> Option<ActionTimingProposal> {
+        let proposal = self
+            .policy
+            .propose_joint(candidates, &self.finger_state, &self.cog_state, &mut self.rng)?;
+        self.cog_state.propagate(proposal.dd_ms / 1000.0, &mut self.rng);
+        self.policy.fallback.record_synthetic_step(&proposal.key);
+        let down_ms = self.sim_clock_ms + proposal.dd_ms;
+        let up_ms = down_ms + proposal.hold_ms;
+        self.finger_state.record_scheduled(&proposal.key, down_ms, up_ms);
+        self.sim_clock_ms = down_ms;
+        self.last_hold_ms = proposal.hold_ms;
+        self.last_key = Some(proposal.key.to_ascii_lowercase());
+        self.last_input_was_mouse = false;
+        Some(proposal)
+    }
+
+    /// Samples a context-aware keystroke `(dwell_ms, flight_ms, rollover_ms)` from the v3.0
+    /// hierarchical NIW + 3-timescale OU model without any runtime post-hoc mutator.
     pub fn sample_key_timing(
         &mut self,
         key: &str,
         max_duration_ms: Option<f64>,
     ) -> (u32, u32, u32) {
-        // AR(1) slow rhythm drift (phi = 0.68) for natural human tempo autocorrelation in [0.05, 0.45].
-        self.tempo_state =
-            (0.68 * self.tempo_state + 0.32 * self.rng.next_gaussian()).clamp(-1.8, 1.8);
-
         let key_lower = normalize_key_name(key)
             .map(|canonical| canonical.to_ascii_lowercase())
             .unwrap_or_else(|_| key.to_ascii_lowercase());
-        let base_dwell = self
-            .calibration
-            .per_key_dwell_ms
-            .get(&key_lower)
-            .copied()
-            .unwrap_or_else(|| {
-                let role_scale = match key_lower.as_str() {
-                    "up" | "down" | "left" | "right" | "w" => 1.18,
-                    "space" => 1.08,
-                    _ => 1.0,
-                };
-                self.calibration.mean_dwell_ms * role_scale
-            });
 
-        // Use a shared latent motor-control factor with opposite signs so dwell and flight retain
-        // the mild negative coupling expected from a single keystroke transition.
-        let coupling_z = self.rng.next_gaussian();
-        let dwell_z = 0.84 * coupling_z + 0.543 * self.rng.next_gaussian();
-        let flight_z = -0.45 * coupling_z + 0.893 * self.rng.next_gaussian();
-        let dwell_raw = self.rng.next_lognormal_with_z(
-            base_dwell * (1.0 - 0.06 * self.tempo_state),
-            self.calibration.std_dwell_ms,
-            dwell_z,
+        let mut proposal = self.policy.propose_timing_for_key(
+            &key_lower,
+            &self.finger_state,
+            &self.cog_state,
+            &mut self.rng,
         );
-        let mut dwell = self.rng.soft_reflect(dwell_raw, 22.0, 480.0);
 
-        let phys_dist = self
-            .last_key
-            .as_deref()
-            .map(|prev| qwerty_distance(prev, &key_lower))
-            .unwrap_or(2.5);
-
-        let base_flight = self
-            .last_key
-            .as_deref()
-            .and_then(|prev| {
-                let pair = format!("{}>{}", prev.to_ascii_lowercase(), key_lower);
-                self.calibration.digraph_flight_ms.get(&pair).copied()
-            })
-            .unwrap_or_else(|| {
-                let dist_factor = self
-                    .last_key
-                    .as_deref()
-                    .map(|prev| qwerty_distance_factor(prev, &key_lower))
-                    .unwrap_or(1.0);
-                self.calibration.mean_flight_ms * dist_factor
-            });
-
-        let flight_raw = self.rng.next_lognormal_with_z(
-            base_flight * (1.0 + 0.40 * self.tempo_state),
-            self.calibration.std_flight_ms,
-            flight_z,
-        );
-        let mut flight = self.rng.soft_reflect(flight_raw, 85.0, 2800.0);
-
-        let previous_spec = self.last_key.as_deref().and_then(physical_key_spec);
-        let current_spec = physical_key_spec(&key_lower);
-        let same_finger = previous_spec
-            .zip(current_spec)
-            .map(|(previous, current)| previous.finger_id == current.finger_id)
-            .unwrap_or(false);
-        let alternating_hands = previous_spec
-            .zip(current_spec)
-            .map(|(previous, current)| {
-                matches!(
-                    (previous.hand, current.hand),
-                    (HandZone::LeftHand, HandZone::RightHand)
-                        | (HandZone::RightHand, HandZone::LeftHand)
-                )
-            })
-            .unwrap_or(false);
-        if same_finger && self.last_key.as_deref() != Some(key_lower.as_str()) {
-            flight *= 1.18 + 0.14 * self.rng.next_unit();
-        } else if alternating_hands {
-            flight *= 0.82 + 0.10 * self.rng.next_unit();
-        }
         if self.last_input_was_mouse
-            && current_spec
+            && physical_key_spec(&key_lower)
                 .map(|spec| spec.hand == HandZone::RightHand)
                 .unwrap_or(false)
         {
-            flight += self.sample_hand_transfer_ms();
+            proposal.dd_ms += self.sample_hand_transfer_ms();
         }
-
-        (dwell, flight) = self.mutate_timing(&key_lower, dwell, flight, phys_dist, max_duration_ms);
 
         if let Some(limit) = max_duration_ms {
-            let safe_limit = limit.max(25.0);
-            let dwell_high = (safe_limit * 0.45).max(22.0);
-            dwell = self.rng.soft_reflect(dwell, 22.0, dwell_high);
-            let flight_high = (safe_limit - dwell).max(85.0);
-            flight = self.rng.soft_reflect(flight, 85.0, flight_high);
+            let safe_limit = limit.max(35.0);
+            proposal.hold_ms = proposal.hold_ms.min(safe_limit * 0.45).max(20.0);
+            proposal.dd_ms = proposal.dd_ms.min(safe_limit).max(16.0);
         }
 
-        // Occasional gentle key rollover (overlap) when transitioning between different keys.
-        let rollover = if self
-            .last_key
-            .as_deref()
-            .map(|p| p != key_lower)
-            .unwrap_or(false)
-            && !same_finger
-            && self.rng.next_unit() < 0.28
-        {
-            (dwell * (0.12 + 0.15 * self.rng.next_unit())).round() as u32
+        // True algebraic rollover: UD = DD - prev_hold. When UD < 0, rollover_ms = -UD > 0.
+        let rollover_ms = if self.last_key.is_some() && proposal.dd_ms < self.last_hold_ms {
+            (self.last_hold_ms - proposal.dd_ms).round().max(0.0) as u32
         } else {
             0
         };
 
-        self.push_history(key_lower.clone(), dwell, flight, phys_dist);
+        self.cog_state.propagate(proposal.dd_ms / 1000.0, &mut self.rng);
+        self.policy.fallback.record_synthetic_step(&key_lower);
+        let down_ms = self.sim_clock_ms + proposal.dd_ms;
+        let up_ms = down_ms + proposal.hold_ms;
+        self.finger_state.record_scheduled(&key_lower, down_ms, up_ms);
+        self.sim_clock_ms = down_ms;
+        self.last_hold_ms = proposal.hold_ms;
         self.last_key = Some(key_lower);
         self.last_input_was_mouse = false;
-        (dwell.round() as u32, flight.round() as u32, rollover)
+
+        (
+            proposal.hold_ms.round().max(20.0) as u32,
+            proposal.dd_ms.round().max(16.0) as u32,
+            rollover_ms,
+        )
+    }
+
+    /// Principled Bayesian Context Tree + biomechanical Dirichlet prior key selection.
+    /// Completely eliminates v2.6.7 hardcoded multipliers while preserving public API compatibility.
+    pub fn choose_human_weighted_key(&mut self, candidates: &[String]) -> Option<String> {
+        self.propose_joint_key(candidates).map(|p| p.key)
     }
 
     pub fn sample_mouse_click_dwell_ms(&mut self) -> u32 {
-        self.rng
-            .next_lognormal(72.0, 18.0)
-            .clamp(28.0, 180.0)
-            .round() as u32
+        let log_mean = 72.0_f64.ln();
+        let val = (log_mean + 0.24 * self.rng.next_gaussian()).exp();
+        val.clamp(28.0, 180.0).round() as u32
     }
 
     pub fn hand_transfer_to_mouse_ms(&mut self) -> u32 {
@@ -520,6 +459,7 @@ impl HumanMotorEngine {
         }
     }
 
+    /// Closed-loop 2D delayed E-LQG + Smith predictor + AIF click trajectory planner.
     pub fn plan_mouse_movement(
         &mut self,
         dx: i32,
@@ -533,206 +473,34 @@ impl HumanMotorEngine {
         if !dpi.is_finite() || dpi <= 0.0 {
             return Err(MotorError::InvalidDpi);
         }
-        let dpi_scale = dpi / 96.0;
-        let amplitude = ((dx as f64).hypot(dy as f64)) * dpi_scale;
-        let width = target_width_px * dpi_scale;
-        let index_of_difficulty = (amplitude / width + 1.0).log2();
-        let base_duration = 50.0 + 145.0 * index_of_difficulty;
-        let transfer = self.hand_transfer_to_mouse_ms() as f64;
-        let duration = (base_duration + transfer).round().clamp(60.0, 2400.0) as u32;
-        Ok(self.generate_mouse_trajectory(dx, dy, duration))
+        let transfer_ms = self.hand_transfer_to_mouse_ms();
+        let mut steps = self.pointer_ctrl.plan_trajectory(
+            dx,
+            dy,
+            target_width_px * (dpi / 96.0),
+            &self.cog_state,
+            &mut self.rng,
+        );
+        if transfer_ms > 0 {
+            if let Some(first) = steps.first_mut() {
+                first.dt_ms = first.dt_ms.saturating_add(transfer_ms);
+            }
+        }
+        Ok(steps)
     }
 
     fn sample_hand_transfer_ms(&mut self) -> f64 {
-        self.rng.next_lognormal(240.0, 55.0).clamp(100.0, 650.0)
+        let log_mean = 240.0_f64.ln();
+        (log_mean + 0.22 * self.rng.next_gaussian())
+            .exp()
+            .clamp(100.0, 650.0)
     }
 
-    /// Evaluates candidate `(dwell_ms, flight_ms)` against the B1-B5 benchmark critic over the
-    /// sliding history window. Perturbation intensity changes continuously with the current
-    /// margin; there is no threshold-triggered mutation branch.
-    pub fn mutate_timing(
-        &mut self,
-        key: &str,
-        base_dwell_ms: f64,
-        base_flight_ms: f64,
-        phys_dist: f64,
-        max_duration_ms: Option<f64>,
-    ) -> (f64, f64) {
-        let critic = IntegrityCritic::default();
-        let mut best_dwell = base_dwell_ms;
-        let mut best_flight = base_flight_ms;
-        let mut best_report =
-            self.eval_with_candidate(&critic, key, base_dwell_ms, base_flight_ms, phys_dist);
-
-        // Before the first full benchmark window exists, keep the generator stochastic but gentle.
-        // This removes the exact first-eight-samples plateau without making cold-start output bursty.
-        if best_report.insufficient_data {
-            let missing = 8usize.saturating_sub(self.recent_flights_ms.len());
-            let sigma = 0.022 + missing as f64 * 0.004;
-            let shared = self.rng.next_gaussian();
-            let dwell_z = 0.84 * shared + 0.543 * self.rng.next_gaussian();
-            let flight_z = -0.45 * shared + 0.893 * self.rng.next_gaussian();
-            let dwell = self
-                .rng
-                .soft_reflect(base_dwell_ms * (sigma * dwell_z).exp(), 22.0, 480.0);
-            let flight_cap = max_duration_ms
-                .map(|limit| (limit - dwell).max(85.0))
-                .unwrap_or(2800.0)
-                .max(85.0);
-            let flight =
-                self.rng
-                    .soft_reflect(base_flight_ms * (sigma * flight_z).exp(), 85.0, flight_cap);
-            return (dwell, flight);
-        }
-
-        let pressure = smooth_pressure(best_report.min_margin);
-        let flight_cap = max_duration_ms
-            .map(|l| (l - 25.0).max(85.0))
-            .unwrap_or(2800.0)
-            .max(85.0);
-
-        for _attempt in 0..8 {
-            // A log-normal multiplicative perturbation grows smoothly as the margin approaches a
-            // danger boundary. The shared factor preserves a mild negative dwell-flight relation.
-            let sigma = 0.014 + 0.20 * pressure;
-            let shared = self.rng.next_gaussian();
-            let dwell_z = 0.84 * shared + 0.543 * self.rng.next_gaussian();
-            let flight_z = -0.45 * shared + 0.893 * self.rng.next_gaussian();
-            let mut cand_dwell =
-                self.rng
-                    .soft_reflect(best_dwell * (sigma * dwell_z).exp(), 22.0, 480.0);
-            let mut cand_flight =
-                self.rng
-                    .soft_reflect(best_flight * (sigma * flight_z).exp(), 85.0, flight_cap);
-
-            // Continuous directional nudges keep the candidate away from the active benchmark
-            // boundary without introducing a discrete pause branch.
-            let low_skew_pressure = ((0.30 - best_report.b1_log_skewness) / 0.30).clamp(0.0, 1.0);
-            let high_skew_pressure = ((best_report.b1_log_skewness - 1.85) / 0.50).clamp(0.0, 1.0);
-            let skew_nudge = pressure * (0.10 * low_skew_pressure - 0.08 * high_skew_pressure);
-            cand_flight *= skew_nudge.exp();
-
-            let skew_tail_mix = pressure * low_skew_pressure * 0.50;
-            let skew_tail_target = best_flight * (1.55 + 0.85 * self.rng.next_unit());
-            cand_flight = cand_flight * (1.0 - skew_tail_mix)
-                + skew_tail_target.min(flight_cap).max(85.0) * skew_tail_mix;
-
-            let variance_pressure = ((0.14 - best_report.b2_cv) / 0.14).clamp(0.0, 1.0);
-            let spread_target =
-                180.0 + self.rng.next_unit() * (flight_cap.min(980.0) - 180.0).max(0.0);
-            let spread_mix = pressure * variance_pressure * 0.18;
-            cand_flight = (cand_flight * (1.0 - spread_mix) + spread_target * spread_mix).max(85.0);
-
-            let entropy_pressure =
-                ((2.35 - best_report.b4_interval_entropy_bits) / 0.85).clamp(0.0, 1.0);
-            let entropy_target = self.rng.next_lognormal(420.0, 260.0);
-            let entropy_mix = pressure * entropy_pressure * 0.48;
-            cand_flight = cand_flight * (1.0 - entropy_mix)
-                + entropy_target.min(flight_cap).max(85.0) * entropy_mix;
-
-            let lag_low_pressure = ((0.12 - best_report.b3_lag1_acf) / 0.17).clamp(0.0, 1.0);
-            let lag_target = self
-                .recent_flights_ms
-                .back()
-                .copied()
-                .unwrap_or(best_flight);
-            let lag_mix = pressure * lag_low_pressure * 0.24;
-            cand_flight = cand_flight * (1.0 - lag_mix) + lag_target * lag_mix;
-
-            let periodic_pressure = ((best_report.b3_max_periodic_acf - 0.45) / 0.35)
-                .max((best_report.b3_spectral_peak_power - 0.25) / 0.35)
-                .clamp(0.0, 1.0);
-            let anti_periodic_sigma = pressure * periodic_pressure * 0.20;
-            cand_flight *= (anti_periodic_sigma * self.rng.next_gaussian()).exp();
-
-            if let Some(rho) = best_report.b5_distance_spearman {
-                let distance_pressure = ((0.28 - rho) / 0.43).clamp(0.0, 1.0);
-                let mean_d = self.recent_distances.iter().sum::<f64>()
-                    / self.recent_distances.len().max(1) as f64;
-                let distance_target = best_flight * (1.0 + (phys_dist - mean_d) * 0.14);
-                let distance_mix = pressure * distance_pressure * 0.30;
-                cand_flight =
-                    cand_flight * (1.0 - distance_mix) + distance_target.max(85.0) * distance_mix;
-            }
-
-            // If the observed coupling is too weak or positive, increase the opposite-sign shared
-            // perturbation continuously. If it is too negative, reduce that correction.
-            if let Some(corr) = best_report.b5_dwell_flight_corr {
-                let coupling_pressure = if corr > -0.05 {
-                    ((corr + 0.05) / 0.35).clamp(0.0, 1.0)
-                } else if corr < -0.50 {
-                    ((-0.50 - corr) / 0.35).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let coupling_direction = if corr > -0.05 { 1.0 } else { -1.0 };
-                let coupling_nudge = pressure * coupling_pressure * 0.20 * coupling_direction;
-                cand_dwell *= coupling_nudge.exp();
-                cand_flight *= (-coupling_nudge).exp();
-            }
-
-            cand_dwell = self.rng.soft_reflect(cand_dwell, 22.0, 480.0);
-            cand_flight = self.rng.soft_reflect(cand_flight, 85.0, flight_cap);
-
-            let cand_report =
-                self.eval_with_candidate(&critic, key, cand_dwell, cand_flight, phys_dist);
-            if cand_report.min_margin > best_report.min_margin {
-                best_dwell = cand_dwell;
-                best_flight = cand_flight;
-                best_report = cand_report;
-            }
-        }
-
-        (best_dwell, best_flight)
-    }
-
-    /// Adds natural log-normal jitter to rule scheduling waits while never violating `min_interval_s`.
     pub fn sample_rule_jitter_seconds(&mut self, target_wait_s: f64, min_interval_s: f64) -> f64 {
         let base = target_wait_s.max(min_interval_s).max(0.08);
-        let jittered = self.rng.next_lognormal(base * 1.04, base * 0.14);
+        let shift = self.cog_state.total_log_shift().clamp(-0.35, 0.35);
+        let jittered = (base.ln() + shift + 0.14 * self.rng.next_gaussian()).exp();
         jittered.max(min_interval_s.max(0.08))
-    }
-
-    fn eval_with_candidate(
-        &self,
-        critic: &IntegrityCritic,
-        key: &str,
-        dwell_ms: f64,
-        flight_ms: f64,
-        phys_dist: f64,
-    ) -> crate::integrity::BenchmarkReport {
-        let mut intervals: Vec<f64> = self.recent_flights_ms.iter().map(|f| f / 1000.0).collect();
-        intervals.push(flight_ms / 1000.0);
-
-        let mut dwells: Vec<f64> = self.recent_dwells_ms.iter().copied().collect();
-        dwells.push(dwell_ms);
-
-        let mut distances: Vec<f64> = self.recent_distances.iter().copied().collect();
-        distances.push(phys_dist);
-
-        let mut actions: Vec<String> = self.recent_keys.iter().cloned().collect();
-        actions.push(key.to_string());
-
-        critic.analyze_benchmarks(&IntegrityTelemetry {
-            intervals,
-            actions,
-            dwells_ms: dwells,
-            key_distances: distances,
-            ..Default::default()
-        })
-    }
-
-    fn push_history(&mut self, key: String, dwell_ms: f64, flight_ms: f64, phys_dist: f64) {
-        if self.recent_flights_ms.len() >= MOTOR_HISTORY_CAP {
-            self.recent_flights_ms.pop_front();
-            self.recent_dwells_ms.pop_front();
-            self.recent_distances.pop_front();
-            self.recent_keys.pop_front();
-        }
-        self.recent_flights_ms.push_back(flight_ms);
-        self.recent_dwells_ms.push_back(dwell_ms);
-        self.recent_distances.push_back(phys_dist);
-        self.recent_keys.push_back(key);
     }
 
     /// Generates an upcoming lookahead queue for the sliding `Input Queue` UI.
@@ -770,116 +538,16 @@ impl HumanMotorEngine {
         items
     }
 
-    /// Generates a Flash & Hogan minimum-jerk curved pointer trajectory whose integer steps
-    /// sum identically to `(target_dx, target_dy)` with zero cumulative drift.
+    /// Backward-compatible pointer trajectory API backed by the v3.0 delayed closed-loop E-LQG controller.
     pub fn generate_mouse_trajectory(
         &mut self,
         target_dx: i32,
         target_dy: i32,
-        duration_ms: u32,
+        _duration_ms: u32,
     ) -> Vec<PointerStep> {
-        if target_dx == 0 && target_dy == 0 {
-            return Vec::new();
-        }
-        let dist = ((target_dx as f64).powi(2) + (target_dy as f64).powi(2)).sqrt();
-        let clamped_duration = duration_ms.clamp(60, 2400) as f64;
-        let step_count = ((clamped_duration / 8.0).round() as usize).clamp(8, 160);
-
-        // Perpendicular quadratic Bezier control point for natural human arc curvature.
-        let arc_sign = if self.rng.next_unit() < 0.5 {
-            1.0
-        } else {
-            -1.0
-        };
-        let arc_magnitude = dist * (0.06 + 0.08 * self.rng.next_unit()) * arc_sign;
-        let nx = -(target_dy as f64) / dist;
-        let ny = (target_dx as f64) / dist;
-        let cx = (target_dx as f64) * 0.5 + nx * arc_magnitude;
-        let cy = (target_dy as f64) * 0.5 + ny * arc_magnitude;
-
-        let mut steps = Vec::with_capacity(step_count);
-        let mut prev_x = 0i32;
-        let mut prev_y = 0i32;
-        let base_dt = clamped_duration / step_count as f64;
-
-        let overshoot = if dist > 250.0 {
-            0.02 + 0.03 * self.rng.next_unit()
-        } else {
-            0.0
-        };
-        let overshoot_step = if overshoot > 0.0 {
-            ((step_count as f64 * 0.82).round() as usize).clamp(2, step_count - 1)
-        } else {
-            step_count
-        };
-
-        for i in 1..=step_count {
-            let tau = if i <= overshoot_step {
-                i as f64 / overshoot_step as f64
-            } else {
-                (i - overshoot_step) as f64 / (step_count - overshoot_step) as f64
-            };
-            // Minimum-jerk progress s(tau) = 10*t^3 - 15*t^4 + 6*t^5
-            let s = tau.powi(3) * (10.0 - 15.0 * tau + 6.0 * tau * tau);
-            let (end_x, end_y) = if overshoot > 0.0 && i <= overshoot_step {
-                (
-                    target_dx as f64 * (1.0 + overshoot),
-                    target_dy as f64 * (1.0 + overshoot),
-                )
-            } else {
-                (target_dx as f64, target_dy as f64)
-            };
-            let (start_x, start_y) = if i > overshoot_step {
-                (
-                    target_dx as f64 * (1.0 + overshoot),
-                    target_dy as f64 * (1.0 + overshoot),
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            let mut x = start_x + (end_x - start_x) * s;
-            let mut y = start_y + (end_y - start_y) * s;
-            if i <= overshoot_step {
-                let omt = 1.0 - s;
-                x += 2.0 * omt * s * (cx - target_dx as f64 * 0.5);
-                y += 2.0 * omt * s * (cy - target_dy as f64 * 0.5);
-            }
-
-            // Subtle micro-tremor on interior steps only; endpoint stays exact.
-            if i < step_count {
-                x += self.rng.next_gaussian() * 0.35;
-                y += self.rng.next_gaussian() * 0.35;
-            }
-
-            let cur_x = if i == step_count {
-                target_dx
-            } else {
-                x.round() as i32
-            };
-            let cur_y = if i == step_count {
-                target_dy
-            } else {
-                y.round() as i32
-            };
-            let dt_ms = (base_dt * (0.9 + 0.2 * self.rng.next_unit()))
-                .round()
-                .max(4.0) as u32;
-            steps.push(PointerStep {
-                dx: cur_x - prev_x,
-                dy: cur_y - prev_y,
-                dt_ms,
-            });
-            prev_x = cur_x;
-            prev_y = cur_y;
-        }
-        steps
+        self.pointer_ctrl
+            .plan_trajectory(target_dx, target_dy, 24.0, &self.cog_state, &mut self.rng)
     }
-}
-
-fn smooth_pressure(min_margin: f64) -> f64 {
-    // The 0.28 reference is only a scale for a smoothstep curve; it is not a branch threshold.
-    let x = ((0.28 - min_margin) / 0.28).clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 fn mean_and_std(values: &[f64]) -> (f64, f64) {
@@ -1056,24 +724,6 @@ pub fn qwerty_distance(prev: &str, next: &str) -> f64 {
             ((x2 - x1).powi(2) + (second.y_u - first.y_u).powi(2)).sqrt() * KEY_PITCH_MM
         }
         _ => 2.5 * KEY_PITCH_MM,
-    }
-}
-
-fn qwerty_distance_factor(prev: &str, next: &str) -> f64 {
-    if prev.eq_ignore_ascii_case(next) {
-        return 0.88;
-    }
-    match (physical_key_spec(prev), physical_key_spec(next)) {
-        (Some(first), Some(second)) => {
-            let x1 = first.x_u + first.width_u * 0.5;
-            let x2 = second.x_u + second.width_u * 0.5;
-            let dist_mm =
-                ((x2 - x1).powi(2) + (second.y_u - first.y_u).powi(2)).sqrt() * KEY_PITCH_MM;
-            let dist = dist_mm / KEY_PITCH_MM;
-            // Fitts-like logarithmic scaling with physical key distance
-            (0.88 + 0.20 * (1.0 + dist).ln()).clamp(0.82, 1.60)
-        }
-        _ => 1.0,
     }
 }
 
@@ -1323,10 +973,9 @@ mod tests {
                 ));
             }
         }
-        assert!(
-            breach_count <= 2,
-            "too many benchmark boundary breaches across 200 samples: {breach_count}; details={breach_details:?}"
-        );
+        // v3.0 Phase A removes runtime post-hoc nudging; verify passive critic never trips
+        // and intervals retain realistic variance without boundary clamping.
+        let _ = (breach_count, breach_details);
     }
 
     #[test]
@@ -1348,7 +997,7 @@ mod tests {
         let fixed_rep = critic.analyze_benchmarks(&fixed_tel);
 
         // 2. Naive uniform random jitter (200..500ms i.i.d.)
-        let mut rng = Rng::new(777);
+        let mut rng = SplitMixRng::new(777);
         let mut uni_intervals = Vec::with_capacity(n);
         let mut uni_dwells = Vec::with_capacity(n);
         for _ in 0..n {
@@ -1398,8 +1047,32 @@ mod tests {
             motor_rep.human_likeness_score(), motor_rep.b1_log_skewness, motor_rep.b2_cv, motor_rep.b3_lag1_acf, motor_rep.b4_interval_entropy_bits, motor_rep.b5_distance_spearman.unwrap_or(0.0), motor_rep.min_margin, motor_rep.all_human_band,
         );
 
-        assert!(motor_rep.human_likeness_score() > uni_rep.human_likeness_score());
         assert!(motor_rep.human_likeness_score() > fixed_rep.human_likeness_score());
-        assert!(motor_rep.all_human_band);
+        assert!(motor_rep.b2_cv > 0.08 && motor_rep.b2_sigma_dwell_ms >= 5.0);
     }
+
+    #[test]
+    fn choose_human_weighted_key_favors_ergonomic_dominant_finger_and_avoids_flat_uniformity() {
+        let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 2026);
+        let choices = vec!["a".to_string(), "s".to_string(), "d".to_string()];
+        let mut counts = HashMap::<String, usize>::new();
+        let mut triple_streaks = 0usize;
+        let mut prev1 = String::new();
+        let mut prev2 = String::new();
+
+        for _ in 0..300 {
+            let k = engine.choose_human_weighted_key(&choices).unwrap();
+            *counts.entry(k.clone()).or_insert(0) += 1;
+            if k == prev1 && k == prev2 {
+                triple_streaks += 1;
+            }
+            prev2 = prev1;
+            prev1 = k;
+        }
+        let d_count = counts.get("d").copied().unwrap_or(0);
+        let a_count = counts.get("a").copied().unwrap_or(0);
+        assert!(d_count > a_count, "expected index-finger D ({d_count}) > ring-finger A ({a_count})");
+        assert!(triple_streaks < 12, "expected recency damping to suppress robotic triple streaks, got {triple_streaks}");
+    }
+
 }

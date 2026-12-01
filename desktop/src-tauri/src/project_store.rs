@@ -5,10 +5,12 @@ use crate::rules::KeymapConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
+
+const KEEP_RECENT_CHAT_TURNS: usize = 8;
+const MAX_ROLLING_SUMMARY_CHARS: usize = 1500;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -67,6 +69,17 @@ impl Default for ProjectSettings {
     }
 }
 
+/// Persistent per-project LLM context memory for incremental rule building.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectContextMemory {
+    #[serde(default)]
+    pub rolling_summary: String,
+    #[serde(default)]
+    pub summarized_turn_count: usize,
+    #[serde(default)]
+    pub domain_notes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedMeta {
     title: String,
@@ -87,6 +100,85 @@ pub struct Project {
     pub chat_history: Vec<Value>,
     #[serde(default)]
     pub settings: ProjectSettings,
+    #[serde(default)]
+    pub context_memory: ProjectContextMemory,
+}
+
+impl Project {
+    /// Deterministically compacts older chat turns (beyond the latest 8) into
+    /// `context_memory.rolling_summary` so long multi-turn sessions stay bounded
+    /// without losing prior routine intent or applied/cancelled proposal outcomes.
+    pub fn compact_context_memory(&mut self) {
+        if self.chat_history.len() <= KEEP_RECENT_CHAT_TURNS {
+            return;
+        }
+        let target_count = self.chat_history.len() - KEEP_RECENT_CHAT_TURNS;
+        if target_count <= self.context_memory.summarized_turn_count {
+            return;
+        }
+
+        let mut lines: Vec<String> = self
+            .context_memory
+            .rolling_summary
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+
+        for entry in &self.chat_history[self.context_memory.summarized_turn_count..target_count] {
+            let role = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant");
+            let raw_text = entry
+                .get("text")
+                .or_else(|| entry.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_text.is_empty() {
+                continue;
+            }
+            let snippet: String = raw_text
+                .replace('\n', " ")
+                .chars()
+                .take(90)
+                .collect();
+            let resolved_tag = entry
+                .get("proposal")
+                .and_then(|p| p.get("resolved"))
+                .and_then(Value::as_str)
+                .map(|r| match r {
+                    "applied" => "[적용됨]",
+                    "cancelled" => "[취소됨]",
+                    _ => "",
+                })
+                .unwrap_or("");
+            let prefix = if role == "user" { "U" } else { "A" };
+            if resolved_tag.is_empty() {
+                lines.push(format!("- {prefix}: {snippet}"));
+            } else {
+                lines.push(format!("- {prefix}{resolved_tag}: {snippet}"));
+            }
+        }
+
+        // Keep newest lines within the character budget.
+        let mut kept: Vec<String> = Vec::new();
+        let mut total_chars = 0usize;
+        for line in lines.into_iter().rev() {
+            let len = line.chars().count() + 1;
+            if total_chars + len > MAX_ROLLING_SUMMARY_CHARS && !kept.is_empty() {
+                break;
+            }
+            total_chars += len;
+            kept.push(line);
+        }
+        kept.reverse();
+
+        self.context_memory.rolling_summary = kept.join("\n");
+        self.context_memory.summarized_turn_count = target_count;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +192,8 @@ struct PortableProjectBundle {
     chat_history: Vec<Value>,
     #[serde(default)]
     settings: ProjectSettings,
+    #[serde(default)]
+    context_memory: ProjectContextMemory,
 }
 
 fn empty_object() -> Value {
@@ -133,25 +227,7 @@ impl ProjectStore {
     }
 
     fn write_text_atomic(path: &Path, content: &str) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-        let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-        let write_result = (|| -> Result<(), StoreError> {
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(StoreError::Io(err));
-        }
+        crate::security_io::write_secure_atomic(path, content.as_bytes())?;
         Ok(())
     }
 
@@ -200,8 +276,12 @@ impl ProjectStore {
         let mut chat_history = Vec::new();
         if chat_path.exists() {
             for line in fs::read_to_string(chat_path)?.lines() {
-                if !line.trim().is_empty() {
-                    chat_history.push(serde_json::from_str(line)?);
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    // Phase 24 (RT-16): Skip truncated/corrupt tail lines instead of hiding the entire project.
+                    if let Ok(entry) = serde_json::from_str(trimmed) {
+                        chat_history.push(entry);
+                    }
                 }
             }
         }
@@ -211,6 +291,13 @@ impl ProjectStore {
             serde_json::from_str(&fs::read_to_string(settings_path)?)?
         } else {
             ProjectSettings::default()
+        };
+
+        let memory_path = dir.join("context-memory.json");
+        let context_memory = if memory_path.exists() {
+            serde_json::from_str(&fs::read_to_string(memory_path)?)?
+        } else {
+            ProjectContextMemory::default()
         };
 
         Ok(Project {
@@ -223,6 +310,7 @@ impl ProjectStore {
             graph_data,
             chat_history,
             settings,
+            context_memory,
         })
     }
 
@@ -241,6 +329,7 @@ impl ProjectStore {
         Self::write_json_atomic(&dir.join("keymap.json"), &validated_keymap)?;
         Self::write_json_atomic(&dir.join("graph.json"), &project.graph_data)?;
         Self::write_json_atomic(&dir.join("settings.json"), &project.settings)?;
+        Self::write_json_atomic(&dir.join("context-memory.json"), &project.context_memory)?;
 
         let mut chat_content = String::new();
         for entry in &project.chat_history {
@@ -268,6 +357,7 @@ impl ProjectStore {
             graph_data: serde_json::json!({}),
             chat_history: Vec::new(),
             settings: ProjectSettings::default(),
+            context_memory: ProjectContextMemory::default(),
         };
         self.save_project(&project)?;
         Ok(project)
@@ -336,8 +426,9 @@ impl ProjectStore {
             .as_deref()
             .filter(|id| *id != project_id)
             .and_then(|id| remaining.iter().find(|p| p.meta.project_id == id))
-            .unwrap_or(&remaining[0])
-            .clone();
+            .or_else(|| remaining.first())
+            .cloned()
+            .ok_or(StoreError::CannotDeleteLastProject)?;
         self.set_active(&next_active.meta.project_id)?;
         Ok(next_active)
     }
@@ -353,6 +444,7 @@ impl ProjectStore {
             graph_data: project.graph_data,
             chat_history: project.chat_history,
             settings: project.settings,
+            context_memory: project.context_memory,
         };
         let mut encoded = serde_json::to_string_pretty(&bundle)?;
         encoded.push('\n');
@@ -360,6 +452,13 @@ impl ProjectStore {
     }
 
     pub fn import_project_json(&self, raw_json: &str) -> Result<Project, StoreError> {
+        const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
+        if raw_json.len() > MAX_IMPORT_BYTES {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "project import payload exceeds 2 MiB limit",
+            )));
+        }
         let mut bundle: PortableProjectBundle = serde_json::from_str(raw_json)?;
         bundle.keymap_data.normalize_and_validate_studio_lanes()?;
         let title = bundle
@@ -374,6 +473,7 @@ impl ProjectStore {
         created.graph_data = bundle.graph_data;
         created.chat_history = bundle.chat_history;
         created.settings = bundle.settings;
+        created.context_memory = bundle.context_memory;
         self.save_project(&created)?;
         self.set_active(&created.meta.project_id)?;
         Ok(created)
@@ -437,6 +537,11 @@ mod tests {
             target_window: "Game Client".into(),
             assistant_model: "gemini-3-8-flash".into(),
         };
+        proj.context_memory = ProjectContextMemory {
+            rolling_summary: "- U: 보스전 설치기 루틴 구성".into(),
+            summarized_turn_count: 1,
+            domain_notes: vec!["D키는 30초 설치기".into()],
+        };
         store.save_project(&proj).unwrap();
 
         let exported = store.export_project_json(&proj.meta.project_id).unwrap();
@@ -447,5 +552,29 @@ mod tests {
         assert_eq!(imported.keymap_data, proj.keymap_data);
         assert_eq!(imported.chat_history, proj.chat_history);
         assert_eq!(imported.settings, proj.settings);
+        assert_eq!(imported.context_memory, proj.context_memory);
+    }
+
+    #[test]
+    fn compact_context_memory_rolls_older_turns_and_preserves_resolution() {
+        let dir = TempDir::new().unwrap();
+        let store = ProjectStore::new(dir.path());
+        let mut proj = store.create_project("장기 세션").unwrap();
+        for i in 0..12 {
+            proj.chat_history.push(serde_json::json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "text": format!("대화 턴 {i}"),
+                "proposal": if i % 2 == 1 {
+                    serde_json::json!({ "resolved": "applied" })
+                } else {
+                    serde_json::Value::Null
+                }
+            }));
+        }
+        proj.compact_context_memory();
+        assert_eq!(proj.context_memory.summarized_turn_count, 4);
+        assert!(proj.context_memory.rolling_summary.contains("대화 턴 0"));
+        assert!(proj.context_memory.rolling_summary.contains("[적용됨]"));
+        assert!(!proj.context_memory.rolling_summary.contains("대화 턴 11"));
     }
 }

@@ -53,7 +53,8 @@ export type BehaviorEffect =
   | { kind: "trigger_pool"; pool_id: string; key_by_var?: string | null }
   | { kind: "open_window"; window_id: string }
   | { kind: "cancel_window"; window_id: string }
-  | { kind: "dispatch_keys"; keys: string[] };
+  | { kind: "dispatch_keys"; keys: string[] }
+  | { kind: "dispatch_random_key"; keys: string[] };
 
 export interface BehaviorRule {
   id: string;
@@ -88,12 +89,19 @@ export interface ProjectSettings {
   assistant_model: string;
 }
 
+export interface ProjectContextMemory {
+  rolling_summary: string;
+  summarized_turn_count: number;
+  domain_notes: string[];
+}
+
 export interface Project {
   meta: ProjectMeta;
   keymap_data: KeymapConfig;
   graph_data: Record<string, unknown>;
   chat_history: Record<string, unknown>[];
   settings?: ProjectSettings;
+  context_memory?: ProjectContextMemory;
 }
 
 export interface AdapterStatusItem {
@@ -144,6 +152,8 @@ export interface RuntimeSnapshot {
   target_window: string;
   target_confirmed: boolean;
   recent_events: ExecutedKeyEvent[];
+  auto_pause_on_human_input?: boolean;
+  state_seq?: number;
 }
 
 export interface AssistantProposal {
@@ -153,6 +163,11 @@ export interface AssistantProposal {
   proposed_timer_pools?: TimerPoolDef[];
   proposed_reaction_windows?: ReactionWindowDef[];
   proposed_behavior_rules?: BehaviorRule[];
+  remove_rule_keys?: string[];
+  remove_state_vars?: string[];
+  remove_timer_pools?: string[];
+  remove_reaction_windows?: string[];
+  remove_behavior_rules?: string[];
   used_remote_llm: boolean;
   model_used: string;
 }
@@ -465,12 +480,67 @@ export async function proposeRulesFromChat(
   return invoke<AssistantProposal>("propose_rules_from_chat", { projectId, prompt, model });
 }
 
-export async function setAssistantApiKey(apiKey: string): Promise<void> {
+export async function applyAssistantProposal(
+  projectId: string,
+  proposal: AssistantProposal
+): Promise<Project> {
+  if (!isTauriRuntime()) {
+    const target =
+      FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
+    const removeKeys = new Set((proposal.remove_rule_keys ?? []).map((k) => k.toUpperCase()));
+    const nextRules = (target.keymap_data.input_rules ?? []).filter(
+      (r) => !r.keys.some((k) => removeKeys.has(k.toUpperCase()))
+    );
+    for (const rule of proposal.proposed_rules ?? []) {
+      const idx = nextRules.findIndex(
+        (r) => JSON.stringify(r.keys) === JSON.stringify(rule.keys)
+      );
+      if (idx >= 0) nextRules[idx] = rule;
+      else nextRules.push(rule);
+    }
+    target.keymap_data = {
+      ...target.keymap_data,
+      input_rules: nextRules,
+      state_vars: [
+        ...(target.keymap_data.state_vars ?? []).filter(
+          (v) => !(proposal.remove_state_vars ?? []).includes(v.name) &&
+            !(proposal.proposed_state_vars ?? []).some((n) => n.name === v.name)
+        ),
+        ...(proposal.proposed_state_vars ?? []),
+      ],
+      timer_pools: [
+        ...(target.keymap_data.timer_pools ?? []).filter(
+          (p) => !(proposal.remove_timer_pools ?? []).includes(p.id) &&
+            !(proposal.proposed_timer_pools ?? []).some((n) => n.id === p.id)
+        ),
+        ...(proposal.proposed_timer_pools ?? []),
+      ],
+      reaction_windows: [
+        ...(target.keymap_data.reaction_windows ?? []).filter(
+          (w) => !(proposal.remove_reaction_windows ?? []).includes(w.id) &&
+            !(proposal.proposed_reaction_windows ?? []).some((n) => n.id === w.id)
+        ),
+        ...(proposal.proposed_reaction_windows ?? []),
+      ],
+      behavior_rules: [
+        ...(target.keymap_data.behavior_rules ?? []).filter(
+          (r) => !(proposal.remove_behavior_rules ?? []).includes(r.id) &&
+            !(proposal.proposed_behavior_rules ?? []).some((n) => n.id === r.id)
+        ),
+        ...(proposal.proposed_behavior_rules ?? []),
+      ],
+    };
+    return { ...target };
+  }
+  return invoke<Project>("apply_assistant_proposal", { projectId, proposal });
+}
+
+export async function setAssistantApiKey(apiKey: string): Promise<AssistantStatus> {
   if (!isTauriRuntime()) {
     fallbackApiKeySet = apiKey.trim().length > 0;
-    return;
+    return getAssistantStatus();
   }
-  return invoke<void>("set_assistant_api_key", { apiKey });
+  return invoke<AssistantStatus>("set_assistant_api_key", { apiKey });
 }
 
 export async function hasAssistantApiKey(): Promise<boolean> {
@@ -522,5 +592,376 @@ export async function subscribeRunnerEvents(
     for (const unlisten of unlisteners) {
       unlisten();
     }
+  };
+}
+
+export interface KeystrokeSample {
+  key: string;
+  prev_key: string | null;
+  dwell_ms: number;
+  flight_ms: number;
+}
+
+export interface MouseTrajectorySample {
+  distance_px: number;
+  target_width_px: number;
+  duration_ms: number;
+  curvature_ratio: number;
+  overshoot_ratio: number;
+  click_dwell_ms: number;
+}
+
+export interface HabitCalibration {
+  custom: boolean;
+  sample_count: number;
+  mean_dwell_ms: number;
+  std_dwell_ms: number;
+  mean_flight_ms: number;
+  std_flight_ms: number;
+  per_key_dwell_ms: Record<string, number>;
+  digraph_flight_ms: Record<string, number>;
+}
+
+export interface MouseHabitProfile {
+  custom: boolean;
+  sample_count: number;
+  fitts_a_ms: number;
+  fitts_b_ms_per_bit: number;
+  mean_curvature: number;
+  mean_overshoot: number;
+  mean_click_dwell_ms: number;
+}
+
+export type ProfilerCollectionState = "off" | "collecting" | "auto_paused_converged";
+
+export interface HabitProfilerStatus {
+  enabled: boolean;
+  state: ProfilerCollectionState;
+  logging_enabled: boolean;
+  keyboard_samples: number;
+  mouse_samples: number;
+  convergence_progress: number;
+  profile_path: string;
+  log_path: string;
+  log_record_count: number;
+  keyboard_calibration: HabitCalibration;
+  mouse_profile: MouseHabitProfile;
+}
+
+export interface CadenceMetricPoint {
+  index: number;
+  ts_ms: number;
+  interval_cv: number;
+  autocorr_lag1: number;
+  dwell_entropy: number;
+  robotic_risk_score: number;
+}
+
+export interface CadenceThresholds {
+  robotic_risk_max: number;
+  interval_cv_min: number;
+  autocorr_max: number;
+  dwell_entropy_min: number;
+}
+
+export interface ArlogStats {
+  file_path: string;
+  record_count: number;
+  skipped_corrupt_lines: number;
+  enabled: boolean;
+  dropped_events?: number;
+  rotated_archive_count?: number;
+}
+
+export interface CadenceSeriesSnapshot {
+  thresholds: CadenceThresholds;
+  points: CadenceMetricPoint[];
+  log_stats: ArlogStats;
+}
+
+let fallbackProfilerEnabled = true;
+let fallbackLoggingEnabled = true;
+let fallbackKbSamples = 0;
+let fallbackMouseSamples = 0;
+
+function buildFallbackProfilerStatus(): HabitProfilerStatus {
+  const converged = fallbackKbSamples >= 48;
+  return {
+    enabled: fallbackProfilerEnabled,
+    state: !fallbackProfilerEnabled
+      ? "off"
+      : converged
+      ? "auto_paused_converged"
+      : "collecting",
+    logging_enabled: fallbackLoggingEnabled,
+    keyboard_samples: fallbackKbSamples,
+    mouse_samples: fallbackMouseSamples,
+    convergence_progress: converged ? 1 : Math.min(0.99, fallbackKbSamples / 48),
+    profile_path: ".adaptive-runner/habit-profile.arprof",
+    log_path: ".adaptive-runner/telemetry/session.arlog",
+    log_record_count: fallbackKbSamples + fallbackMouseSamples,
+    keyboard_calibration: {
+      custom: fallbackKbSamples >= 4,
+      sample_count: fallbackKbSamples,
+      mean_dwell_ms: 58,
+      std_dwell_ms: 11,
+      mean_flight_ms: 340,
+      std_flight_ms: 68,
+      per_key_dwell_ms: {},
+      digraph_flight_ms: {},
+    },
+    mouse_profile: {
+      custom: fallbackMouseSamples >= 4,
+      sample_count: fallbackMouseSamples,
+      fitts_a_ms: 85,
+      fitts_b_ms_per_bit: 135,
+      mean_curvature: 1.07,
+      mean_overshoot: 0.04,
+      mean_click_dwell_ms: 72,
+    },
+  };
+}
+
+export async function getProfilerStatus(): Promise<HabitProfilerStatus> {
+  if (!isTauriRuntime()) return buildFallbackProfilerStatus();
+  return invoke<HabitProfilerStatus>("get_profiler_status");
+}
+
+export async function setProfilerEnabled(enabled: boolean): Promise<HabitProfilerStatus> {
+  if (!isTauriRuntime()) {
+    fallbackProfilerEnabled = enabled;
+    return buildFallbackProfilerStatus();
+  }
+  return invoke<HabitProfilerStatus>("set_profiler_enabled", { enabled });
+}
+
+export async function setTelemetryLoggingEnabled(enabled: boolean): Promise<HabitProfilerStatus> {
+  if (!isTauriRuntime()) {
+    fallbackLoggingEnabled = enabled;
+    return buildFallbackProfilerStatus();
+  }
+  return invoke<HabitProfilerStatus>("set_telemetry_logging_enabled", { enabled });
+}
+
+export async function ingestHabitKeySample(sample: KeystrokeSample): Promise<HabitProfilerStatus> {
+  if (!isTauriRuntime()) {
+    if (fallbackProfilerEnabled) fallbackKbSamples += 1;
+    return buildFallbackProfilerStatus();
+  }
+  return invoke<HabitProfilerStatus>("ingest_habit_key_sample", { sample });
+}
+
+export async function ingestHabitMouseSample(
+  sample: MouseTrajectorySample
+): Promise<HabitProfilerStatus> {
+  if (!isTauriRuntime()) {
+    if (fallbackProfilerEnabled) fallbackMouseSamples += 1;
+    return buildFallbackProfilerStatus();
+  }
+  return invoke<HabitProfilerStatus>("ingest_habit_mouse_sample", { sample });
+}
+
+export async function resetHabitProfiler(): Promise<HabitProfilerStatus> {
+  if (!isTauriRuntime()) {
+    fallbackKbSamples = 0;
+    fallbackMouseSamples = 0;
+    return buildFallbackProfilerStatus();
+  }
+  return invoke<HabitProfilerStatus>("reset_habit_profiler");
+}
+
+export async function getCadenceSeries(limit = 120): Promise<CadenceSeriesSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      thresholds: {
+        robotic_risk_max: 0.7,
+        interval_cv_min: 0.08,
+        autocorr_max: 0.85,
+        dwell_entropy_min: 1.1,
+      },
+      points: [],
+      log_stats: {
+        file_path: ".adaptive-runner/telemetry/session.arlog",
+        record_count: fallbackKbSamples + fallbackMouseSamples,
+        skipped_corrupt_lines: 0,
+        enabled: fallbackLoggingEnabled,
+      },
+    };
+  }
+  return invoke<CadenceSeriesSnapshot>("get_cadence_series", { limit });
+}
+
+export async function minimizeToTray(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("minimize_to_tray");
+}
+
+export async function setAutoPauseOnHumanInput(enabled: boolean): Promise<RuntimeSnapshot> {
+  if (!isTauriRuntime()) {
+    return { ...buildFallbackSnapshot(), auto_pause_on_human_input: enabled };
+  }
+  return invoke<RuntimeSnapshot>("set_auto_pause_on_human_input", { enabled });
+}
+
+
+export interface ProvenanceStats {
+  admitted_human_events: number;
+  rejected_synthetic_software: number;
+  rejected_synthetic_hid: number;
+  rejected_during_armed_or_cooldown: number;
+  digraph_gaps_marked: number;
+}
+
+export interface PolicyObservabilityStats {
+  neural_calls: number;
+  fallback_calls: number;
+  circuit_breaker_trips: number;
+  last_latency_us: number;
+  circuit_open: boolean;
+}
+
+export interface PlatformCapabilities {
+  os: string;
+  display_server: string;
+  uinput_available: boolean;
+  native_io_compiled: boolean;
+  recommended_backend: string;
+}
+
+export interface CollectorStatusResponse {
+  enabled: boolean;
+  state: string;
+  gate_state: "armed" | "draining" | "disarmed_clean" | "human_collectable";
+  keyboard_samples: number;
+  mouse_samples: number;
+  convergence_progress: number;
+  provenance_stats: ProvenanceStats;
+  rotated_archive_count?: number;
+  state_seq?: number;
+}
+
+export interface HubHealthResponse {
+  version: string;
+  runner_armed: boolean;
+  collector_enabled: boolean;
+  motor_stats: PolicyObservabilityStats;
+  modules: Array<{ name: string; status: string; independent_lifecycle: boolean }>;
+  state_seq?: number;
+}
+
+export async function collectorStart(): Promise<CollectorStatusResponse> {
+  if (!isTauriRuntime()) {
+    fallbackProfilerEnabled = true;
+    return collectorStatus();
+  }
+  return invoke<CollectorStatusResponse>("collector_start");
+}
+
+export async function collectorPause(): Promise<CollectorStatusResponse> {
+  if (!isTauriRuntime()) {
+    fallbackProfilerEnabled = false;
+    return collectorStatus();
+  }
+  return invoke<CollectorStatusResponse>("collector_pause");
+}
+
+export async function collectorStatus(): Promise<CollectorStatusResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: fallbackProfilerEnabled,
+      state: fallbackProfilerEnabled ? "collecting" : "off",
+      gate_state: "human_collectable",
+      keyboard_samples: fallbackKbSamples,
+      mouse_samples: fallbackMouseSamples,
+      convergence_progress: Math.min(0.99, fallbackKbSamples / 48),
+      rotated_archive_count: 0,
+      state_seq: Date.now(),
+      provenance_stats: {
+        admitted_human_events: fallbackKbSamples,
+        rejected_synthetic_software: 0,
+        rejected_synthetic_hid: 0,
+        rejected_during_armed_or_cooldown: 0,
+        digraph_gaps_marked: 0,
+      },
+    };
+  }
+  return invoke<CollectorStatusResponse>("collector_status");
+}
+
+export async function hubHealth(): Promise<HubHealthResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      version: "3.4.0",
+      runner_armed: fallbackActive,
+      collector_enabled: fallbackProfilerEnabled,
+      motor_stats: {
+        neural_calls: 0,
+        fallback_calls: 0,
+        circuit_breaker_trips: 0,
+        last_latency_us: 0,
+        circuit_open: false,
+      },
+      state_seq: Date.now(),
+      modules: [
+        { name: "hub", status: "healthy", independent_lifecycle: true },
+        { name: "collector", status: fallbackProfilerEnabled ? "collecting" : "paused", independent_lifecycle: true },
+        { name: "runner", status: fallbackActive ? "armed" : "disarmed", independent_lifecycle: true },
+        { name: "motor", status: "ready", independent_lifecycle: true },
+        { name: "calibration", status: "ready", independent_lifecycle: true },
+      ],
+    };
+  }
+  return invoke<HubHealthResponse>("hub_health");
+}
+
+export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
+  if (!isTauriRuntime()) {
+    return {
+      os: "browser",
+      display_server: "dom",
+      uinput_available: false,
+      native_io_compiled: false,
+      recommended_backend: "Virtual Sandbox",
+    };
+  }
+  return invoke<PlatformCapabilities>("get_platform_capabilities");
+}
+
+export async function getMotorPolicyStats(): Promise<PolicyObservabilityStats> {
+  if (!isTauriRuntime()) {
+    return {
+      neural_calls: 0,
+      fallback_calls: 0,
+      circuit_breaker_trips: 0,
+      last_latency_us: 0,
+      circuit_open: false,
+    };
+  }
+  return invoke<PolicyObservabilityStats>("get_motor_policy_stats");
+}
+
+export async function promoteCalibrationArtifact(
+  artifactPath: string,
+  manifestJson: string
+): Promise<PolicyObservabilityStats> {
+  if (!isTauriRuntime()) {
+    return getMotorPolicyStats();
+  }
+  return invoke<PolicyObservabilityStats>("promote_calibration_artifact", {
+    artifactPath,
+    manifestJson,
+  });
+}
+
+export async function subscribeCollectorState(
+  onCollector: (status: CollectorStatusResponse) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unlisten: UnlistenFn = await listen<CollectorStatusResponse>(
+    "collector://state",
+    (event) => onCollector(event.payload)
+  );
+  return () => {
+    unlisten();
   };
 }

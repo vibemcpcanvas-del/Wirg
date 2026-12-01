@@ -84,7 +84,7 @@ export function KeyboardReactor({
               ? isWindowsTarget
                 ? "Sending SendInput"
                 : "Simulating rule dispatch"
-              : "Standby"}
+              : "Automation Idle"}
           </span>
         </div>
       </div>

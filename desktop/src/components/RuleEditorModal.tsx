@@ -38,6 +38,7 @@ export function formatBehaviorRuleLabel(rule: BehaviorRule): string {
       if (e.kind === "cancel_window") return `Cancel(${e.window_id})`;
       if (e.kind === "open_window") return `Open(${e.window_id})`;
       if (e.kind === "dispatch_keys") return `Key(${e.keys.join("+").toUpperCase()})`;
+      if (e.kind === "dispatch_random_key") return `Random(${e.keys.join("/").toUpperCase()})`;
       return e.kind;
     })
     .join(", ");

@@ -12,6 +12,11 @@ export interface ChatProposal {
   timerPools?: TimerPoolDef[];
   reactionWindows?: ReactionWindowDef[];
   behaviorRules?: BehaviorRule[];
+  removeRuleKeys?: string[];
+  removeStateVars?: string[];
+  removeTimerPools?: string[];
+  removeReactionWindows?: string[];
+  removeBehaviorRules?: string[];
   modelUsed: string;
   usedRemote: boolean;
   resolved?: "applied" | "cancelled";

@@ -130,7 +130,18 @@ pub fn chord_usage(raw: &str) -> Result<HidChordUsage, HidUsageError> {
             .last()
             .ok_or_else(|| HidUsageError::UnsupportedKey(canonical.clone()))?,
     )?;
-    if main_key.usage_id == 0 || main_key.modifier_mask != 0 {
+    // Phase 24 (RT-24): Allow standalone modifier keys (e.g. SHIFT, CTRL, ALT) for game parity,
+    // while still rejecting invalid multi-modifier chords with no main key (e.g. CTRL+SHIFT).
+    if main_key.usage_id == 0 {
+        if parts.len() == 1 && main_key.modifier_mask != 0 {
+            return Ok(HidChordUsage {
+                main_key,
+                modifier_mask: main_key.modifier_mask,
+            });
+        }
+        return Err(HidUsageError::UnsupportedKey(canonical));
+    }
+    if main_key.modifier_mask != 0 {
         return Err(HidUsageError::UnsupportedKey(canonical));
     }
     Ok(HidChordUsage {

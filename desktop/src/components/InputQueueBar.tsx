@@ -71,7 +71,7 @@ export function InputQueueBar({ queue, recentEvents }: InputQueueBarProps) {
       )}
 
       <div className="pt-2 border-t border-zinc-900 text-[11px] font-mono text-zinc-500">
-        Hotkeys: CAPS_LOCK Arm/Pause · PAUSE Emergency Stop · Auto-pause on manual input
+        Hotkeys: CAPS_LOCK Arm/Pause · PAUSE Emergency Stop · Manual CAPS_LOCK Control
       </div>
     </>
   );

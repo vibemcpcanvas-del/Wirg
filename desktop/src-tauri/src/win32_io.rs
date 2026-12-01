@@ -543,8 +543,12 @@ pub mod win32_native {
     const WH_MOUSE_LL: i32 = 14;
     const WM_QUIT: u32 = 0x0012;
     const WM_KEYDOWN: usize = 0x0100;
+    const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
+    const WM_SYSKEYUP: usize = 0x0105;
+    const WM_MOUSEMOVE: usize = 0x0200;
     const WM_LBUTTONDOWN: usize = 0x0201;
+    const WM_LBUTTONUP: usize = 0x0202;
     const WM_RBUTTONDOWN: usize = 0x0204;
     const WM_MBUTTONDOWN: usize = 0x0207;
     const LLKHF_INJECTED: u32 = 0x0000_0010;
@@ -671,24 +675,26 @@ pub mod win32_native {
     }
 
     unsafe extern "system" fn collect_window_proc(hwnd: HWND, l_param: isize) -> i32 {
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return 1;
-        }
-        let mut buf = vec![0u16; (len as usize) + 1];
-        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if copied > 0 {
-            let title = String::from_utf16_lossy(&buf[..copied as usize])
-                .trim()
-                .to_string();
-            if !title.is_empty() {
-                let titles = &mut *(l_param as *mut Vec<String>);
-                titles.push(title);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if IsWindowVisible(hwnd) == 0 || l_param == 0 {
+                return;
             }
-        }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return;
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied > 0 {
+                let title = String::from_utf16_lossy(&buf[..copied as usize])
+                    .trim()
+                    .to_string();
+                if !title.is_empty() {
+                    let titles = &mut *(l_param as *mut Vec<String>);
+                    titles.push(title);
+                }
+            }
+        }));
         1
     }
 
@@ -716,7 +722,9 @@ pub mod win32_native {
         fn focus_snapshot(&self, authorized_title: &str) -> FocusSnapshot {
             let fg = unsafe { GetForegroundWindow() };
             let fg_title = read_window_title(fg);
-            let focus_valid = !fg_title.is_empty() && fg_title == authorized_title.trim();
+            let norm_fg = fg_title.trim().trim_start_matches('*').trim_start_matches('●').trim();
+            let norm_auth = authorized_title.trim().trim_start_matches('*').trim_start_matches('●').trim();
+            let focus_valid = !norm_fg.is_empty() && norm_fg == norm_auth;
 
             let mut rect = RECT::default();
             let got_rect = fg != 0 && unsafe { GetWindowRect(fg, &mut rect) } != 0;
@@ -1099,74 +1107,159 @@ pub mod win32_native {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MouseHookKind {
+        Move,
+        LeftDown,
+        LeftUp,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HookSignal {
         ArmToggle,
         Shutdown,
         HumanInput(Option<u32>),
+        HumanKeyHabit {
+            vk_code: u32,
+            pressed: bool,
+            time_ms: u32,
+        },
+        HumanMouseHabit {
+            x: i32,
+            y: i32,
+            kind: MouseHookKind,
+            time_ms: u32,
+        },
     }
 
     static HOOK_ARM_VK: AtomicU16 = AtomicU16::new(0x14); // CAPS_LOCK
     static HOOK_SHUTDOWN_VK: AtomicU16 = AtomicU16::new(0x13); // PAUSE
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static RAW_INPUT_ATTRIBUTION_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LAST_MOUSE_MOVE_SAMPLE_MS: AtomicU32 = AtomicU32::new(0);
     static HOOK_SIGNAL_TX: Mutex<Option<std::sync::mpsc::Sender<HookSignal>>> = Mutex::new(None);
+    static SAFETY_SIGNAL_TX: Mutex<Option<std::sync::mpsc::Sender<HookSignal>>> = Mutex::new(None);
+    static ATOMIC_EMERGENCY_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+    pub fn take_atomic_emergency_shutdown() -> bool {
+        ATOMIC_EMERGENCY_SHUTDOWN.swap(false, Ordering::SeqCst)
+    }
 
     pub fn set_raw_input_attribution_active(active: bool) {
         RAW_INPUT_ATTRIBUTION_ACTIVE.store(active, Ordering::Release);
     }
 
     unsafe extern "system" fn ll_keyboard_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-        if code >= 0 && l_param != 0 {
-            let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
-            // Ignore our own SendInput events cleanly via magic extra_info tag.
-            let is_runner_event = kb.dw_extra_info == RUNNER_MAGIC_EXTRA_INFO;
-            if !is_runner_event && (w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN) {
-                let arm_vk = HOOK_ARM_VK.load(Ordering::Relaxed) as u32;
-                let shut_vk = HOOK_SHUTDOWN_VK.load(Ordering::Relaxed) as u32;
-                let sig = if kb.vk_code == shut_vk {
-                    Some(HookSignal::Shutdown)
-                } else if kb.vk_code == arm_vk {
-                    Some(HookSignal::ArmToggle)
-                } else if (kb.flags & LLKHF_INJECTED) == 0
-                    && HOOK_ACTIVE.load(Ordering::Relaxed)
-                    && !RAW_INPUT_ATTRIBUTION_ACTIVE.load(Ordering::Relaxed)
-                {
-                    Some(HookSignal::HumanInput(Some(kb.vk_code)))
-                } else {
-                    None
-                };
-                if let Some(signal) = sig {
-                    if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if code >= 0 && l_param != 0 {
+                let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
+                let is_runner_event = kb.dw_extra_info == RUNNER_MAGIC_EXTRA_INFO;
+                let is_hardware_human = !is_runner_event && (kb.flags & LLKHF_INJECTED) == 0;
+                let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
+                let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
+
+                if !is_runner_event && is_down {
+                    let arm_vk = HOOK_ARM_VK.load(Ordering::Relaxed) as u32;
+                    let shut_vk = HOOK_SHUTDOWN_VK.load(Ordering::Relaxed) as u32;
+                    if kb.vk_code == shut_vk {
+                        ATOMIC_EMERGENCY_SHUTDOWN.store(true, Ordering::SeqCst);
+                        if let Ok(guard) = SAFETY_SIGNAL_TX.lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(HookSignal::Shutdown);
+                            }
+                        }
+                    } else if kb.vk_code == arm_vk {
+                        if let Ok(guard) = SAFETY_SIGNAL_TX.lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(HookSignal::ArmToggle);
+                            }
+                        }
+                    } else if is_hardware_human
+                        && HOOK_ACTIVE.load(Ordering::Relaxed)
+                        && !RAW_INPUT_ATTRIBUTION_ACTIVE.load(Ordering::Relaxed)
+                    {
+                        if let Ok(guard) = SAFETY_SIGNAL_TX.lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(HookSignal::HumanInput(Some(kb.vk_code)));
+                            }
+                        }
+                    } else if is_hardware_human && !HOOK_ACTIVE.load(Ordering::Relaxed) {
+                        if let Ok(guard) = HOOK_SIGNAL_TX.lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(HookSignal::HumanKeyHabit {
+                                    vk_code: kb.vk_code,
+                                    pressed: true,
+                                    time_ms: kb.time,
+                                });
+                            }
+                        }
+                    }
+                } else if is_hardware_human && is_up && !HOOK_ACTIVE.load(Ordering::Relaxed) {
+                    if let Ok(guard) = HOOK_SIGNAL_TX.lock() {
                         if let Some(tx) = guard.as_ref() {
-                            let _ = tx.send(signal);
+                            let _ = tx.send(HookSignal::HumanKeyHabit {
+                                vk_code: kb.vk_code,
+                                pressed: false,
+                                time_ms: kb.time,
+                            });
                         }
                     }
                 }
             }
-        }
+        }));
         CallNextHookEx(0, code, w_param, l_param)
     }
 
     unsafe extern "system" fn ll_mouse_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-        if code >= 0
-            && l_param != 0
-            && HOOK_ACTIVE.load(Ordering::Relaxed)
-            && !RAW_INPUT_ATTRIBUTION_ACTIVE.load(Ordering::Relaxed)
-        {
-            let ms = &*(l_param as *const MSLLHOOKSTRUCT);
-            let is_click =
-                w_param == WM_LBUTTONDOWN || w_param == WM_RBUTTONDOWN || w_param == WM_MBUTTONDOWN;
-            if is_click
-                && ms.dw_extra_info != RUNNER_MAGIC_EXTRA_INFO
-                && (ms.flags & LLMHF_INJECTED) == 0
-            {
-                if let Ok(guard) = HOOK_SIGNAL_TX.try_lock() {
-                    if let Some(tx) = guard.as_ref() {
-                        let _ = tx.send(HookSignal::HumanInput(None));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if code >= 0 && l_param != 0 {
+                let ms = &*(l_param as *const MSLLHOOKSTRUCT);
+                let is_hardware_human =
+                    ms.dw_extra_info != RUNNER_MAGIC_EXTRA_INFO && (ms.flags & LLMHF_INJECTED) == 0;
+                if is_hardware_human {
+                    if HOOK_ACTIVE.load(Ordering::Relaxed) {
+                        if !RAW_INPUT_ATTRIBUTION_ACTIVE.load(Ordering::Relaxed) {
+                            let is_click = w_param == WM_LBUTTONDOWN
+                                || w_param == WM_RBUTTONDOWN
+                                || w_param == WM_MBUTTONDOWN;
+                            if is_click {
+                                if let Ok(guard) = SAFETY_SIGNAL_TX.lock() {
+                                    if let Some(tx) = guard.as_ref() {
+                                        let _ = tx.send(HookSignal::HumanInput(None));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let habit_kind = match w_param {
+                            WM_LBUTTONDOWN => Some(MouseHookKind::LeftDown),
+                            WM_LBUTTONUP => Some(MouseHookKind::LeftUp),
+                            WM_MOUSEMOVE => {
+                                let prev = LAST_MOUSE_MOVE_SAMPLE_MS.load(Ordering::Relaxed);
+                                if ms.time.wrapping_sub(prev) >= 12 {
+                                    LAST_MOUSE_MOVE_SAMPLE_MS.store(ms.time, Ordering::Relaxed);
+                                    Some(MouseHookKind::Move)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(kind) = habit_kind {
+                            if let Ok(guard) = HOOK_SIGNAL_TX.lock() {
+                                if let Some(tx) = guard.as_ref() {
+                                    let _ = tx.send(HookSignal::HumanMouseHabit {
+                                        x: ms.pt.x,
+                                        y: ms.pt.y,
+                                        kind,
+                                        time_ms: ms.time,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
+        }));
         CallNextHookEx(0, code, w_param, l_param)
     }
 
@@ -1212,21 +1305,27 @@ pub mod win32_native {
         on_signal: F,
     ) -> GlobalHookGuard
     where
-        F: Fn(HookSignal) + Send + 'static,
+        F: Fn(HookSignal) + Send + Sync + 'static,
     {
         HOOK_ARM_VK.store(arm_vk, Ordering::Relaxed);
         HOOK_SHUTDOWN_VK.store(shutdown_vk, Ordering::Relaxed);
-        let (tx, rx) = std::sync::mpsc::channel::<HookSignal>();
+        let (habit_tx, habit_rx) = std::sync::mpsc::channel::<HookSignal>();
         if let Ok(mut guard) = HOOK_SIGNAL_TX.lock() {
-            *guard = Some(tx);
+            *guard = Some(habit_tx);
+        }
+        let (safety_tx, safety_rx) = std::sync::mpsc::channel::<HookSignal>();
+        if let Ok(mut guard) = SAFETY_SIGNAL_TX.lock() {
+            *guard = Some(safety_tx);
         }
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let hooks_installed = Arc::new(AtomicBool::new(false));
         let tid_clone = Arc::clone(&thread_id);
         let installed_clone = Arc::clone(&hooks_installed);
+        let on_signal_shared = Arc::new(on_signal);
+        let on_safety = Arc::clone(&on_signal_shared);
 
-        thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("adaptive-win32-hooks".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
@@ -1246,17 +1345,23 @@ pub mod win32_native {
                     UnhookWindowsHookEx(m_hook);
                 }
                 HOOK_ACTIVE.store(false, Ordering::Relaxed);
-            })
-            .expect("failed to spawn win32 hook thread");
+            });
 
-        thread::Builder::new()
+        let _ = thread::Builder::new()
+            .name("adaptive-safety-dispatcher".into())
+            .spawn(move || {
+                while let Ok(sig) = safety_rx.recv() {
+                    on_safety(sig);
+                }
+            });
+
+        let _ = thread::Builder::new()
             .name("adaptive-hook-dispatcher".into())
             .spawn(move || {
-                while let Ok(sig) = rx.recv() {
-                    on_signal(sig);
+                while let Ok(sig) = habit_rx.recv() {
+                    on_signal_shared(sig);
                 }
-            })
-            .expect("failed to spawn hook signal dispatcher");
+            });
 
         GlobalHookGuard {
             thread_id,

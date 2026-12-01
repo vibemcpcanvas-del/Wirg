@@ -270,6 +270,9 @@ pub enum BehaviorEffect {
     DispatchKeys {
         keys: Vec<String>,
     },
+    DispatchRandomKey {
+        keys: Vec<String>,
+    },
 }
 
 fn default_step_one() -> i64 {
@@ -311,15 +314,15 @@ pub struct KeymapConfig {
     pub shutdown_key: String,
     #[serde(default = "default_tracked_keys")]
     pub tracked_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub input_rules: Vec<InputRule>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub state_vars: Vec<StateVarDef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub timer_pools: Vec<TimerPoolDef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub reaction_windows: Vec<ReactionWindowDef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub behavior_rules: Vec<BehaviorRule>,
 }
 
@@ -544,6 +547,12 @@ impl KeymapConfig {
             }
         }
 
+        if self.input_rules.len() > 64 || self.behavior_rules.len() > 64 {
+            return Err(RuleError::InvalidBehaviorPrimitive(
+                "rule count exceeds 64-rule safety cap".into(),
+            ));
+        }
+
         let mut pool_ids = BTreeSet::new();
         for p in &mut self.timer_pools {
             p.id = p.id.trim().to_string();
@@ -558,9 +567,9 @@ impl KeymapConfig {
             {
                 return Err(RuleError::IntervalOutOfRange("timer_pool duration_seconds"));
             }
-            if p.max_slots == 0 {
+            if p.max_slots == 0 || p.max_slots > 32 {
                 return Err(RuleError::InvalidBehaviorPrimitive(
-                    "timer_pool max_slots must be >= 1".into(),
+                    "timer_pool max_slots must be between 1 and 32".into(),
                 ));
             }
         }
@@ -581,11 +590,22 @@ impl KeymapConfig {
                     "reaction_window duration_seconds",
                 ));
             }
-            w.cancel_keys = w
-                .cancel_keys
-                .iter()
-                .map(|k| normalize_key_name(k))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut norm_cancel = Vec::with_capacity(w.cancel_keys.len());
+            for k in &w.cancel_keys {
+                let canonical = normalize_key_name(k)?;
+                let overlaps_control = chord_key_names(&canonical)?.iter().try_fold(
+                    false,
+                    |overlaps, part| -> Result<bool, RuleError> {
+                        let vk = canonical_vk(key_to_vk(part)?);
+                        Ok(overlaps || vk == arm_vk || vk == shutdown_vk)
+                    },
+                )?;
+                if overlaps_control {
+                    return Err(RuleError::ControlHotkeyOverlap);
+                }
+                norm_cancel.push(canonical);
+            }
+            w.cancel_keys = norm_cancel;
         }
 
         let mut rule_ids = BTreeSet::new();
@@ -599,10 +619,20 @@ impl KeymapConfig {
             match &mut rule.trigger {
                 RuleTrigger::OnKey { key } => {
                     *key = normalize_key_name(key)?;
+                    let overlaps_control = chord_key_names(key)?.iter().try_fold(
+                        false,
+                        |overlaps, part| -> Result<bool, RuleError> {
+                            let vk = canonical_vk(key_to_vk(part)?);
+                            Ok(overlaps || vk == arm_vk || vk == shutdown_vk)
+                        },
+                    )?;
+                    if overlaps_control {
+                        return Err(RuleError::ControlHotkeyOverlap);
+                    }
                 }
                 RuleTrigger::OnInterval { seconds } => {
                     if !seconds.is_finite()
-                        || *seconds <= 0.0
+                        || *seconds < 0.05
                         || *seconds > MAX_RULE_INTERVAL_SECONDS
                     {
                         return Err(RuleError::IntervalOutOfRange("behavior trigger interval"));
@@ -724,7 +754,7 @@ impl KeymapConfig {
                             )));
                         }
                     }
-                    BehaviorEffect::DispatchKeys { keys } => {
+                    BehaviorEffect::DispatchKeys { keys } | BehaviorEffect::DispatchRandomKey { keys } => {
                         if keys.is_empty() {
                             return Err(RuleError::InvalidBehaviorPrimitive(
                                 "DispatchKeys must not be empty".into(),
@@ -1065,6 +1095,8 @@ pub fn vk_to_key_name(vk: u16) -> Option<String> {
         0x27 => Some("RIGHT".into()),
         0x14 => Some("CAPS_LOCK".into()),
         0x13 => Some("PAUSE".into()),
+        0x15 => Some("HANGUL".into()),
+        0x19 => Some("HANJA".into()),
         0x60..=0x69 => Some(format!("NUMPAD{}", vk - 0x60)),
         0x6A => Some("NUMPAD_MUL".into()),
         0x6B => Some("NUMPAD_ADD".into()),
@@ -1139,6 +1171,8 @@ fn special_key_vk(name: &str) -> Option<u16> {
         "RIGHT" => Some(0x27),
         "CAPS_LOCK" => Some(0x14),
         "PAUSE" => Some(0x13),
+        "HANGUL" => Some(0x15),
+        "HANJA" => Some(0x19),
         _ => None,
     }
 }

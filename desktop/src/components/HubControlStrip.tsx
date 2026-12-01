@@ -1,0 +1,110 @@
+import { useEffect, useState } from "react";
+import {
+  collectorPause,
+  collectorStart,
+  collectorStatus,
+  subscribeCollectorState,
+  type CollectorStatusResponse,
+} from "../ipc/client";
+
+interface HubControlStripProps {
+  runnerArmed: boolean;
+}
+
+/**
+ * Phase 20 (T7): Independent Collector vs Runner Hub control strip.
+ * Replaces the legacy coupled Run/Stop assumption so background human habit collection
+ * runs independently of Runner automation execution with visible provenance isolation.
+ */
+export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
+  const [collector, setCollector] = useState<CollectorStatusResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    let unsub: (() => void) | undefined;
+    let lastSeq = 0;
+    const apply = (res: CollectorStatusResponse) => {
+      if (disposed) return;
+      const seq = res.state_seq ?? 0;
+      if (seq > 0 && seq < lastSeq) return;
+      if (seq > 0) lastSeq = seq;
+      setCollector(res);
+    };
+    collectorStatus().then(apply).catch(() => {});
+    subscribeCollectorState(apply)
+      .then((fn) => {
+        if (disposed) fn();
+        else unsub = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  }, [runnerArmed]);
+
+  const toggleCollector = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const next = collector?.enabled ? await collectorPause() : await collectorStart();
+      setCollector(next);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const gateLabel =
+    collector?.gate_state === "human_collectable"
+      ? "Human Collectable"
+      : collector?.gate_state === "armed"
+        ? "Blocked (Runner Armed)"
+        : collector?.gate_state === "draining"
+          ? "Draining KeyUp"
+          : "Cooldown (500ms)";
+
+  const rejectedTotal =
+    (collector?.provenance_stats.rejected_synthetic_software ?? 0) +
+    (collector?.provenance_stats.rejected_synthetic_hid ?? 0) +
+    (collector?.provenance_stats.rejected_during_armed_or_cooldown ?? 0);
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/90 px-3 py-2 text-xs text-zinc-200">
+      <div className="flex items-center gap-3">
+        <span className="font-semibold text-zinc-100">Hub v3.4</span>
+        <span
+          className={`rounded px-2 py-0.5 font-medium ${
+            collector?.enabled
+              ? "bg-emerald-950 text-emerald-300 border border-emerald-800/60"
+              : "bg-zinc-900 text-zinc-400 border border-zinc-700"
+          }`}
+        >
+          Collector: {collector?.enabled ? "ON (Independent)" : "PAUSED"}
+        </span>
+        <span
+          className={`rounded px-2 py-0.5 font-medium ${
+            runnerArmed
+              ? "bg-amber-950 text-amber-300 border border-amber-800/60"
+              : "bg-zinc-900 text-zinc-400 border border-zinc-700"
+          }`}
+        >
+          Runner: {runnerArmed ? "ARMED" : "DISARMED"}
+        </span>
+        <span className="text-zinc-400">
+          Barrier: <strong className="text-zinc-200">{gateLabel}</strong> · Human:{" "}
+          <strong className="text-emerald-300">{collector?.keyboard_samples ?? 0}</strong> ·
+          Blocked Synthetic: <strong className="text-zinc-300">{rejectedTotal}</strong>
+        </span>
+      </div>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={toggleCollector}
+        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+      >
+        {collector?.enabled ? "Pause Collector" : "Start Collector"}
+      </button>
+    </div>
+  );
+}
