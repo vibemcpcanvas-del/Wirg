@@ -92,6 +92,8 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-02 | `9873e8f` | update | Merge pull request #4 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
+| 2026-12-01 | `04dd3e1` | `chore(ci)` | pin all GitHub Actions to 40-char SHAs, enforce minimal permissions, and use draft-first release |
 | 2026-12-01 | `01acf21` | update | Merge pull request #3 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
 | 2026-12-01 | `9b0cb34` | `docs(plans)` | sync Phase 08-25 and M4 status with verified v3.4.0 implementation |
 | 2026-12-01 | `403ff71` | `feat(wirg)` | add bounded synchronous idle guard with fallback recursion and circuit breaker |
@@ -115,6 +117,4 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 | 2026-11-29 | `337b21f` | `fix(v2.4.1)` | fix RawMouse FFI padding, Raw Input debounce reset, HID chord mask/click/watchdog |
 | 2026-11-29 | `a7d6eb0` | `fix(tauri)` | gate windows detach_hid_controller with #[cfg(target_os = " windows\)] |
 | 2026-11-29 | `24b0d97` | `feat` | implement v2.2 physical kinematics (104-key/Fitts) and v2.3 USB HID + Raw Input isolation |
-| 2026-11-29 | `c917c88` | `fix(tauri)` | resolve non-windows native-io error conversion |
-| 2026-11-29 | `ab54f24` | `fix` | resolve H-1/H-2/H-3/M-1/M-2/M-3 runtime safety, gate, and UI review items |
 <!-- AUTO-LOG:END -->
