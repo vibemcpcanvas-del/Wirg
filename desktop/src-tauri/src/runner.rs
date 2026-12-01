@@ -5,18 +5,19 @@
 use crate::authority::{AuthorityState, ControlAuthority};
 use crate::integrity::{BenchmarkReport, CircuitBreaker, IntegrityCritic, IntegrityTelemetry};
 use crate::motor::{qwerty_distance, HumanMotorEngine};
+#[cfg(target_os = "windows")]
+use crate::rules::key_to_vk;
 use crate::rules::{
-    compare_operator, key_to_vk, normalize_key_name, vk_to_key_name, BehaviorEffect, BehaviorGuard,
+    compare_operator, normalize_key_name, vk_to_key_name, BehaviorEffect, BehaviorGuard,
     BehaviorRule, InputRule, KeymapConfig, PoolFullPolicy, PoolRetriggerPolicy, RuleTrigger,
     STATE_DIM,
 };
 use crate::telemetry_adapter::HubTelemetryFrame;
 use crate::vision_adapter::{GateDecision, SafetyGateAdapter};
-#[cfg(not(target_os = "windows"))]
-use crate::win32_io::SensorAdapter;
+#[cfg(target_os = "windows")]
+use crate::win32_io::AuthorizedWindowController;
 use crate::win32_io::{
-    ActionKind, AuthorizedWindowController, ControllerAdapter, IoError, KinematicAction,
-    VirtualSandboxAdapter,
+    ActionKind, ControllerAdapter, IoError, KinematicAction, VirtualSandboxAdapter,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -686,6 +687,7 @@ impl RunnerRuntime {
                 detail: "Not connected".into(),
             };
         };
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut status = adapter.status();
         #[cfg(target_os = "windows")]
         {
@@ -793,6 +795,7 @@ impl RunnerRuntime {
             .take();
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn handle_raw_input_event(
         &self,
         event: crate::raw_input_guard::RawInputEvent,
@@ -937,6 +940,7 @@ impl RunnerRuntime {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn process_human_input(&self, maybe_vk: Option<u32>, now: f64) {
         if let Some(vk) = maybe_vk {
             if let Some(kname) = vk_to_key_name(vk as u16) {
@@ -1132,8 +1136,7 @@ impl RunnerRuntime {
         let mut pending_behavior_keys: VecDeque<(String, String)> = VecDeque::new();
 
         while self.worker_active.load(Ordering::Acquire) {
-            #[cfg(target_os = "windows")]
-            if crate::win32_io::win32_native::take_atomic_emergency_shutdown() {
+            if crate::win32_io::take_atomic_emergency_shutdown() {
                 self.pressed_ledger.trigger_abort();
                 let _ = self.pressed_ledger.atomic_drain_all();
                 self.authority.fail_closed();
@@ -2053,4 +2056,68 @@ mod tests {
         assert!(seen.len() >= 2, "expected random variety across a/s/d, got {seen:?}");
     }
 
+
+    #[test]
+    fn raw_input_adapter_device_ignored_and_zero_handle_triggers_fail_closed_takeover() {
+        use crate::motor::HabitCalibration;
+        use crate::raw_input_guard::{RawInputEvent, RawInputEventKind, RawInputGuard};
+
+        let rt = RunnerRuntime::new(HumanMotorEngine::new(HabitCalibration::default(), 55));
+        rt.authority.arm().expect("arm runtime");
+        assert_eq!(rt.authority.state(), AuthorityState::Armed);
+
+        let guard = RawInputGuard::new([0x1001isize]).expect("valid adapter handle");
+
+        // Adapter-owned device event must be ignored (no false takeover).
+        rt.handle_raw_input_event(
+            RawInputEvent {
+                device_handle: 0x1001isize,
+                kind: RawInputEventKind::KeyDown {
+                    virtual_key: 0x41,
+                    scan_code: 0x1E,
+                    flags: 0,
+                },
+            },
+            &guard,
+            10.0,
+        );
+        assert_eq!(rt.authority.state(), AuthorityState::Armed);
+
+        // Zero / unmapped handle (e.g. WM_INPUT_DEVICE_CHANGE race) must fail-closed to takeover.
+        rt.handle_raw_input_event(
+            RawInputEvent {
+                device_handle: 0,
+                kind: RawInputEventKind::KeyDown {
+                    virtual_key: 0x42,
+                    scan_code: 0x30,
+                    flags: 0,
+                },
+            },
+            &guard,
+            10.1,
+        );
+        assert_ne!(rt.authority.state(), AuthorityState::Armed);
+    }
+
+    #[test]
+    fn atomic_emergency_shutdown_latch_triggers_and_consumes_once() {
+        // Clear any prior state first.
+        let _ = crate::win32_io::take_atomic_emergency_shutdown();
+        assert!(!crate::win32_io::take_atomic_emergency_shutdown());
+
+        crate::win32_io::trigger_atomic_emergency_shutdown();
+        assert!(crate::win32_io::take_atomic_emergency_shutdown());
+        // Consumed exactly once.
+        assert!(!crate::win32_io::take_atomic_emergency_shutdown());
+    }
+
+    #[test]
+    fn monotonic_clock_is_non_decreasing_across_consecutive_reads() {
+        let s1 = monotonic_secs();
+        let ms1 = monotonic_ms();
+        let s2 = monotonic_secs();
+        let ms2 = monotonic_ms();
+        assert!(s2 >= s1, "monotonic_secs regressed: {s1} -> {s2}");
+        assert!(ms2 >= ms1, "monotonic_ms regressed: {ms1} -> {ms2}");
+    }
 }

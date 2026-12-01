@@ -1,9 +1,24 @@
 //! Mockable OS sensor/controller traits, high-precision timing helper, and gated Win32 boundary.
 
 use crate::authority::{ArmedStep, AuthorityError};
-use crate::rules::{chord_key_names, key_to_vk, normalize_key_name, RuleError};
+#[cfg(target_os = "windows")]
+use crate::rules::chord_key_names;
+use crate::rules::{key_to_vk, normalize_key_name, RuleError};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Cross-platform atomic emergency shutdown latch (set by OS safety hook or test/control plane,
+/// consumed once by the runtime worker loop to guarantee fail-closed preemption).
+static ATOMIC_EMERGENCY_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn trigger_atomic_emergency_shutdown() {
+    ATOMIC_EMERGENCY_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+pub fn take_atomic_emergency_shutdown() -> bool {
+    ATOMIC_EMERGENCY_SHUTDOWN.swap(false, Ordering::SeqCst)
+}
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -487,6 +502,7 @@ pub fn fallback_scan_code(canonical: &str) -> u16 {
 
 /// Enumerates visible OS desktop windows alongside the safe built-in virtual sandbox targets.
 pub fn enumerate_target_windows() -> Vec<WindowTarget> {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut targets = vec![WindowTarget {
         title: "Sandbox (Virtual)".to_string(),
         is_virtual: true,
@@ -1138,11 +1154,7 @@ pub mod win32_native {
     static LAST_MOUSE_MOVE_SAMPLE_MS: AtomicU32 = AtomicU32::new(0);
     static HOOK_SIGNAL_TX: Mutex<Option<std::sync::mpsc::Sender<HookSignal>>> = Mutex::new(None);
     static SAFETY_SIGNAL_TX: Mutex<Option<std::sync::mpsc::Sender<HookSignal>>> = Mutex::new(None);
-    static ATOMIC_EMERGENCY_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-    pub fn take_atomic_emergency_shutdown() -> bool {
-        ATOMIC_EMERGENCY_SHUTDOWN.swap(false, Ordering::SeqCst)
-    }
+    pub use super::{take_atomic_emergency_shutdown, trigger_atomic_emergency_shutdown};
 
     pub fn set_raw_input_attribution_active(active: bool) {
         RAW_INPUT_ATTRIBUTION_ACTIVE.store(active, Ordering::Release);
@@ -1161,7 +1173,7 @@ pub mod win32_native {
                     let arm_vk = HOOK_ARM_VK.load(Ordering::Relaxed) as u32;
                     let shut_vk = HOOK_SHUTDOWN_VK.load(Ordering::Relaxed) as u32;
                     if kb.vk_code == shut_vk {
-                        ATOMIC_EMERGENCY_SHUTDOWN.store(true, Ordering::SeqCst);
+                        trigger_atomic_emergency_shutdown();
                         if let Ok(guard) = SAFETY_SIGNAL_TX.lock() {
                             if let Some(tx) = guard.as_ref() {
                                 let _ = tx.send(HookSignal::Shutdown);

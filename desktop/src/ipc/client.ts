@@ -965,3 +965,56 @@ export async function subscribeCollectorState(
     unlisten();
   };
 }
+
+export interface NativeCalibrationReport {
+  artifact_sha256: string;
+  artifact_bytes: number;
+  human_samples_used: number;
+  rejected_synthetic: number;
+  lora_merged: boolean;
+  w2_fit_ms: number;
+  policy_stats: PolicyObservabilityStats;
+}
+
+export async function runNativeCalibration(): Promise<NativeCalibrationReport> {
+  if (!isTauriRuntime()) {
+    return {
+      artifact_sha256: "browser-preview",
+      artifact_bytes: 0,
+      human_samples_used: 0,
+      rejected_synthetic: 0,
+      lora_merged: false,
+      w2_fit_ms: 0,
+      policy_stats: await getMotorPolicyStats(),
+    };
+  }
+  return invoke<NativeCalibrationReport>("run_native_calibration");
+}
+
+export async function rollbackCalibrationArtifact(): Promise<PolicyObservabilityStats> {
+  if (!isTauriRuntime()) {
+    return getMotorPolicyStats();
+  }
+  return invoke<PolicyObservabilityStats>("rollback_calibration_artifact");
+}
+
+export interface DriftReport {
+  psi_ln: number;
+  status: "insufficient_data" | "stable" | "warn" | "halt_drift";
+  baseline_n: number;
+  candidate_n: number;
+  recommendation: string;
+}
+
+export async function checkCalibrationDrift(): Promise<DriftReport> {
+  if (!isTauriRuntime()) {
+    return {
+      psi_ln: 0,
+      status: "insufficient_data",
+      baseline_n: 0,
+      candidate_n: 0,
+      recommendation: "Collect at least 20 verified human keystrokes to evaluate drift.",
+    };
+  }
+  return invoke<DriftReport>("check_calibration_drift");
+}

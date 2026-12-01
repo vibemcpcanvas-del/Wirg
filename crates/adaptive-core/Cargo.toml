@@ -1,0 +1,15 @@
+[package]
+name = "adaptive-core"
+version = "3.4.0"
+description = "Adaptive Runner pure OS/GUI-free core domain logic (Hexagonal Core)"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+flate2 = "1"
+
+[dev-dependencies]
+tempfile = "3"

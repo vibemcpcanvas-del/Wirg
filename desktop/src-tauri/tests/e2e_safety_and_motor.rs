@@ -382,3 +382,111 @@ fn v33_secure_atomic_io_and_rt_affinity_e2e() {
     assert!(disable_process_timer_throttling().is_ok());
     assert!(pin_current_thread_to_p_cores().is_ok());
 }
+
+#[test]
+fn native_calibration_weights_sha256_and_hot_load_e2e() {
+    use adaptive_runner_desktop_lib::motor::{HabitCalibration, HumanMotorEngine};
+    use adaptive_runner_desktop_lib::motor_onnx::{GruMixLogNormWeights, NeuralPolicyManifest};
+    use adaptive_runner_desktop_lib::self_calibrate::{
+        atomic_write_with_rollback, rollback_from_prev, sha256_hex,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let weights = GruMixLogNormWeights::initialized_prior(2026);
+    let bytes = weights.to_bytes();
+    let sha = sha256_hex(&bytes);
+    assert_eq!(sha.len(), 64);
+    assert!(bytes.len() < 2 * 1024 * 1024);
+
+    let bin_path = dir.path().join("mtpp_v3_fp32.armtpp");
+    atomic_write_with_rollback(&bin_path, &bytes).expect("write v1");
+    let mut tampered = bytes.clone();
+    tampered[20] ^= 0xFF;
+    assert_ne!(sha256_hex(&tampered), sha);
+
+    // Hot-load valid artifact into live HumanMotorEngine
+    let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 42);
+    let manifest = NeuralPolicyManifest {
+        artifact_sha256: sha.clone(),
+        ..NeuralPolicyManifest::default()
+    };
+    engine
+        .load_neural_artifact(&bytes, manifest)
+        .expect("hot-load valid .armtpp");
+
+    // Atomic overwrite + rollback restores exact SHA-256
+    atomic_write_with_rollback(&bin_path, &tampered).expect("write v2");
+    assert!(rollback_from_prev(&bin_path).expect("rollback"));
+    let restored = std::fs::read(&bin_path).expect("read restored");
+    assert_eq!(sha256_hex(&restored), sha);
+}
+
+#[test]
+fn production_soak_10k_neural_and_concurrent_authority_e2e() {
+    use adaptive_runner_desktop_lib::authority::ControlAuthority;
+    use adaptive_runner_desktop_lib::motor::{HabitCalibration, HumanMotorEngine};
+    use adaptive_runner_desktop_lib::motor_onnx::{GruMixLogNormWeights, NeuralPolicyManifest};
+    use adaptive_runner_desktop_lib::self_calibrate::{compute_keystroke_posterior, sha256_hex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    // 1. Verify posterior adaptation genuinely shifts weights & SHA-256
+    let base_w = GruMixLogNormWeights::initialized_prior(2026);
+    let mut adapted_w = base_w.clone();
+    let log_holds: Vec<f64> = (0..120).map(|i| -2.45 + (i as f64 % 5.0) * 0.02).collect();
+    let log_dds: Vec<f64> = (0..120).map(|i| -1.95 + (i as f64 % 7.0) * 0.03).collect();
+    let post = compute_keystroke_posterior(&log_holds, &log_dds);
+    adapted_w.adapt_timing_head_from_posterior(
+        post.mu_h as f32,
+        post.mu_dd as f32,
+        post.sd_h as f32,
+        post.sd_dd as f32,
+    );
+    let bytes = adapted_w.to_bytes();
+    let sha = sha256_hex(&bytes);
+    assert_ne!(sha256_hex(&base_w.to_bytes()), sha);
+
+    // 2. 10,000-step live HumanMotorEngine + adapted neural MTPP soak (0 NaN, 0 panics, bounded timings)
+    let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 99991);
+    let manifest = NeuralPolicyManifest {
+        artifact_sha256: sha,
+        ..NeuralPolicyManifest::default()
+    };
+    engine.load_neural_artifact(&bytes, manifest).expect("load adapted neural weights");
+    engine.set_human_sample_count(500);
+    let choices = vec!["a".to_string(), "s".to_string(), "d".to_string(), "w".to_string()];
+
+    for _ in 0..10_000usize {
+        let prop = engine.propose_joint_key(&choices).expect("valid neural proposal");
+        assert!(prop.hold_ms.is_finite() && prop.hold_ms > 0.0 && prop.hold_ms < 2000.0);
+        assert!(prop.dd_ms.is_finite() && prop.dd_ms > 0.0 && prop.dd_ms < 5000.0);
+    }
+
+    // 3. Multi-threaded ControlAuthority preemption stress (4 threads x 500 ops)
+    let auth = Arc::new(ControlAuthority::new());
+    auth.arm().expect("arm");
+    let mut handles = Vec::new();
+    for tid in 0..4u64 {
+        let a = Arc::clone(&auth);
+        handles.push(thread::spawn(move || {
+            for i in 0..500u64 {
+                let now = ((tid * 500 + i) as f64) * 0.01;
+                if i % 5 == 0 {
+                    let _ = a.human_input(now);
+                } else {
+                    let _ = a.advance(now);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("authority soak thread clean");
+    }
+    let saves = Arc::new(AtomicUsize::new(0));
+    let s1 = Arc::clone(&saves);
+    let s2 = Arc::clone(&saves);
+    assert!(auth.shutdown(move || { s1.fetch_add(1, Ordering::SeqCst); }));
+    assert!(!auth.shutdown(move || { s2.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(saves.load(Ordering::SeqCst), 1);
+}

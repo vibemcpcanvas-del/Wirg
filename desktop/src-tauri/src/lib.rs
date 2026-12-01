@@ -1,24 +1,26 @@
-pub mod arlog_store;
-pub mod authority;
+pub use adaptive_core::arlog_store;
+pub use adaptive_core::authority;
 pub mod commands;
 pub mod habit_profiler;
 pub mod hid_bridge;
 pub mod hid_usage;
-pub mod integrity;
+pub use adaptive_core::integrity;
 pub mod llm;
 pub mod motor;
 pub mod motor_v3;
 pub mod hub_contract;
 pub mod motor_onnx;
-pub mod provenance;
+pub use adaptive_core::provenance;
 pub mod rt_affinity;
 pub mod security_io;
 pub mod platform_io;
 pub mod project_store;
 pub mod raw_input_guard;
-pub mod rules;
+pub use adaptive_core::rules;
 pub mod runner;
-pub mod telemetry_adapter;
+pub use adaptive_core::drift;
+pub use adaptive_core::self_calibrate;
+pub use adaptive_core::telemetry_adapter;
 pub mod vision_adapter;
 pub mod win32_io;
 
@@ -64,7 +66,21 @@ pub fn run() {
     let _ = rt_affinity::disable_process_timer_throttling();
     let workspace = resolve_workspace_root();
     let profiler = Arc::new(HabitProfilerService::initialize(&workspace));
-    let runtime = RunnerRuntime::new(HumanMotorEngine::new(profiler.initial_calibration(), 17));
+    let mut boot_motor = HumanMotorEngine::new(profiler.initial_calibration(), 17);
+    {
+        let model_dir = workspace.join(".adaptive-runner").join("models");
+        let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+        let model_manifest = model_dir.join("manifest.json");
+        if let (Ok(bytes), Ok(m_str)) = (std::fs::read(&model_bin), std::fs::read_to_string(&model_manifest)) {
+            if let Ok(manifest) = serde_json::from_str::<motor_onnx::NeuralPolicyManifest>(&m_str) {
+                let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
+                if !expected.is_empty() && self_calibrate::sha256_hex(&bytes) == expected {
+                    let _ = boot_motor.load_neural_artifact(&bytes, manifest);
+                }
+            }
+        }
+    }
+    let runtime = RunnerRuntime::new(boot_motor);
     // Default to manual CAPS_LOCK arm/pause control so clicking or moving to target windows does not auto-pause.
     runtime.set_auto_pause_on_human_input(false);
     let state = AppState {
@@ -218,6 +234,9 @@ pub fn run() {
             commands::hub_health,
             commands::get_motor_policy_stats,
             commands::promote_calibration_artifact,
+            commands::run_native_calibration,
+            commands::rollback_calibration_artifact,
+            commands::check_calibration_drift,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Adaptive Runner desktop");

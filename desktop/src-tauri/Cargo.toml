@@ -18,6 +18,7 @@ hardware-hid = ["dep:serialport"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+adaptive-core = { path = "../../crates/adaptive-core" }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

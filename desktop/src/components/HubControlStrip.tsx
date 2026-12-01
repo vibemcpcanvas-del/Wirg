@@ -2,7 +2,12 @@ import { useEffect, useState } from "react";
 import {
   collectorPause,
   collectorStart,
+  checkCalibrationDrift,
   collectorStatus,
+  type DriftReport,
+  rollbackCalibrationArtifact,
+  runNativeCalibration,
+  type NativeCalibrationReport,
   subscribeCollectorState,
   type CollectorStatusResponse,
 } from "../ipc/client";
@@ -19,6 +24,9 @@ interface HubControlStripProps {
 export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
   const [collector, setCollector] = useState<CollectorStatusResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [calBusy, setCalBusy] = useState(false);
+  const [calNote, setCalNote] = useState<string | null>(null);
+  const [drift, setDrift] = useState<DriftReport | null>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -32,6 +40,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
       setCollector(res);
     };
     collectorStatus().then(apply).catch(() => {});
+    checkCalibrationDrift().then((d) => { if (!disposed) setDrift(d); }).catch(() => {});
     subscribeCollectorState(apply)
       .then((fn) => {
         if (disposed) fn();
@@ -43,6 +52,32 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
       unsub?.();
     };
   }, [runnerArmed]);
+
+  const handleNativeCalibrate = async () => {
+    if (calBusy) return;
+    setCalBusy(true);
+    try {
+      const report: NativeCalibrationReport = await runNativeCalibration();
+      setCalNote(`Calibrated (${report.artifact_sha256.slice(0, 8)} · W2 ${report.w2_fit_ms.toFixed(1)}ms)`);
+    } catch {
+      setCalNote("Calibration failed");
+    } finally {
+      setCalBusy(false);
+    }
+  };
+
+  const handleRollback = async () => {
+    if (calBusy) return;
+    setCalBusy(true);
+    try {
+      await rollbackCalibrationArtifact();
+      setCalNote("Rolled back to .prev");
+    } catch {
+      setCalNote("No .prev backup");
+    } finally {
+      setCalBusy(false);
+    }
+  };
 
   const toggleCollector = async () => {
     if (busy) return;
@@ -91,20 +126,53 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
         >
           Runner: {runnerArmed ? "ARMED" : "DISARMED"}
         </span>
+        {drift && drift.status !== "insufficient_data" && (
+          <span
+            className={`rounded px-2 py-0.5 font-medium ${
+              drift.status === "stable"
+                ? "bg-emerald-950/70 text-emerald-300 border border-emerald-800/60"
+                : drift.status === "warn"
+                  ? "bg-amber-950/70 text-amber-300 border border-amber-800/60"
+                  : "bg-rose-950/70 text-rose-300 border border-rose-800/60"
+            }`}
+            title={drift.recommendation}
+          >
+            PSI: {drift.psi_ln.toFixed(2)} ({drift.status === "stable" ? "Stable" : drift.status === "warn" ? "Warn" : "Drift"})
+          </span>
+        )}
         <span className="text-zinc-400">
           Barrier: <strong className="text-zinc-200">{gateLabel}</strong> · Human:{" "}
           <strong className="text-emerald-300">{collector?.keyboard_samples ?? 0}</strong> ·
           Blocked Synthetic: <strong className="text-zinc-300">{rejectedTotal}</strong>
         </span>
       </div>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={toggleCollector}
-        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
-      >
-        {collector?.enabled ? "Pause Collector" : "Start Collector"}
-      </button>
+      <div className="flex items-center gap-2">
+        {calNote && <span className="text-[11px] text-emerald-300">{calNote}</span>}
+        <button
+          type="button"
+          disabled={calBusy}
+          onClick={handleNativeCalibrate}
+          className="rounded border border-emerald-800/70 bg-emerald-950/60 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-50"
+        >
+          {calBusy ? "Calibrating..." : "Auto-Calibrate"}
+        </button>
+        <button
+          type="button"
+          disabled={calBusy}
+          onClick={handleRollback}
+          className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+        >
+          Rollback
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={toggleCollector}
+          className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+        >
+          {collector?.enabled ? "Pause Collector" : "Start Collector"}
+        </button>
+      </div>
     </div>
   );
 }

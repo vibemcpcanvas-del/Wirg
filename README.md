@@ -86,3 +86,35 @@ Run sim to create deterministic JSONL traces. Fit a model with fit using trainin
 Live mode requires all three explicit gates, --confirm-live, --authorized-window with the exact local window title, and --model with a fitted behavior model. It is available only on Windows.
 
 Automated tests establish keymap validation, offline CLI behavior, replay diagnostics, and adapter dispatch and sampling through mocks. They do not establish physical keyboard delivery, real hook timing, foreground-window races, live application behavior, or hardware fidelity. No GUI event loop is needed for the offline workflow.
+
+## 버전 변경 이력 (자동 기록)
+
+<!-- AUTO-LOG:START -->
+| 날짜 | 커밋 | 구분 | 변경 내용 |
+| :--- | :--- | :--- | :--- |
+| 2026-11-30 | `0590127` | `feat(K-15)` | add automated Windows GitHub Release workflow (Stable/RC + SHA256) and codify policies in AGENTS.md |
+| 2026-11-30 | `9ec74f5` | `feat(K-08,K-09)` | lift atomic emergency shutdown to platform-neutral path and add OS parity tests |
+| 2026-11-30 | `615c155` | `fix(K-07)` | eliminate all 7 Linux cross-platform Rust compiler warnings |
+| 2026-11-30 | `1765cab` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
+| 2026-11-30 | `95e4c60` | `chore(vm)` | add SESSION_HANDOFF.md and reproducible Linux VM bootstrap script |
+| 2026-11-30 | `cb0ed9f` | `feat(v3.4.0)` | complete Phase 13-25 motor v3, Hub v3.3, and Red-Team v3.4 hardening |
+| 2026-11-29 | `337b21f` | `fix(v2.4.1)` | fix RawMouse FFI padding, Raw Input debounce reset, HID chord mask/click/watchdog |
+| 2026-11-29 | `a7d6eb0` | `fix(tauri)` | gate windows detach_hid_controller with #[cfg(target_os = " windows\)] |
+| 2026-11-29 | `24b0d97` | `feat` | implement v2.2 physical kinematics (104-key/Fitts) and v2.3 USB HID + Raw Input isolation |
+| 2026-11-29 | `c917c88` | `fix(tauri)` | resolve non-windows native-io error conversion |
+| 2026-11-29 | `ab54f24` | `fix` | resolve H-1/H-2/H-3/M-1/M-2/M-3 runtime safety, gate, and UI review items |
+| 2026-11-29 | `8c89282` | `feat` | composable behavior engine + multi-benchmark keystroke mutation |
+| 2026-11-29 | `d837277` | `feat(ar-hub)` | add extensible telemetry and safety gate adapters |
+| 2026-11-28 | `cde9382` | `feat` | connect live Tauri v2 runtime, Win32 I/O, AI assistant settings, and per-project save/export/import |
+| 2026-11-28 | `e3468fe` | `fix(ci)` | install numpy alongside cpu torch to silence stderr warning in pytest |
+| 2026-11-28 | `1feb7fe` | `fix(ci)` | add bundle.icon for MSI bundler and use extra-index-url for pytest |
+| 2026-11-28 | `fdd8b22` | `feat` | add Modern Black Tauri v2 desktop core, motor engine, and CI |
+| 2026-11-28 | `d2a8216` | `feat(phase-06)` | add Blueprint editor, LLM chat assistant, and project CRUD save slots |
+| 2026-11-27 | `0ffa7b9` | update | Phase 05: deliver standalone I/O simulator, IPC, adaptive bridge, and GUI keymap studio |
+| 2026-11-27 | `7d777bb` | update | Phase 04: add user keymaps, encoding handling, replay audit, and delivery docs |
+| 2026-11-27 | `d75b9fa` | update | Phase 03: harden two-track statistical runner and offline CLI |
+| 2026-11-27 | `d329026` | update | Phase 02: modularize adaptive runner and enforce safety gates |
+| 2026-11-27 | `ae80fea` | `feat(phase-01)` | complete baseline audit, mock harness, and characterization tests |
+| 2026-11-27 | `511be2a` | `fix` | anchor /build/ and /dist/ in .gitignore so harness/build is tracked |
+| 2026-11-27 | `9061282` | `chore` | bootstrap Codex harness for adaptive_runner (7월 22일.py) |
+<!-- AUTO-LOG:END -->

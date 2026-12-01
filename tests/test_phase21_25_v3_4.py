@@ -83,7 +83,7 @@ TS_SRC = ROOT / "desktop" / "src"
 
 class TestPhase21To25V34Hardening(unittest.TestCase):
     def test_all_25_rust_files_have_balanced_delimiters_and_zero_try_lock_drops(self) -> None:
-        rs_files = sorted(RUST_SRC.glob("*.rs"))
+        rs_files = sorted(list(RUST_SRC.glob("*.rs")) + list((ROOT / "crates" / "adaptive-core" / "src").glob("*.rs")))
         self.assertGreaterEqual(len(rs_files), 25)
         for rs in rs_files:
             check_balanced_rust_delimiters(rs)
@@ -124,7 +124,7 @@ class TestPhase21To25V34Hardening(unittest.TestCase):
         self.assertIn('version = "3.4.0"', cargo_toml)
 
     def test_rt_hardening_invariants_across_rust_and_ts(self) -> None:
-        prov_rs = (RUST_SRC / "provenance.rs").read_text(encoding="utf-8")
+        prov_rs = ((ROOT / "crates" / "adaptive-core" / "src" / "provenance.rs")).read_text(encoding="utf-8")
         self.assertIn("DRAINING_WATCHDOG_MS", prov_rs)
         self.assertIn("pub fn admit_mouse_event", prov_rs)
         self.assertIn("pub fn effective_state", prov_rs)
