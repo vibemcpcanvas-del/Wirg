@@ -18,6 +18,7 @@ pub mod project_store;
 pub mod raw_input_guard;
 pub use adaptive_core::rules;
 pub mod runner;
+pub use adaptive_core::self_calibrate;
 pub use adaptive_core::telemetry_adapter;
 pub mod vision_adapter;
 pub mod win32_io;
