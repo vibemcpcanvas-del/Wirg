@@ -92,7 +92,18 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
-| 2026-11-30 | `0590127` | `feat(K-15)` | add automated Windows GitHub Release workflow (Stable/RC + SHA256) and codify policies in AGENTS.md |
+| 2026-12-01 | `7ec0360` | update | Merge pull request #2 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
+| 2026-12-01 | `3fcd537` | `fix(self-calibrate)` | write rollback temp file with write handle before sync_all for Windows compatibility |
+| 2026-12-01 | `7a65cca` | `fix(ci)` | pass RUSTFLAGS via workflow env block for Windows PowerShell compatibility |
+| 2026-12-01 | `0068a19` | `fix(ci)` | align Windows installer bundle and rust-cache paths with workspace root |
+| 2026-12-01 | `2baa6c8` | `feat(drift)` | add natural-log PSI cadence drift monitor & Hub badge, eliminate final manifest warning (0 warnings on Linux & Windows) |
+| 2026-12-01 | `7a1f81a` | `feat(calibration)` | adapt neural timing head from Empirical-Bayes posterior, add one-click Rollback UI, and verify 10k soak |
+| 2026-12-01 | `f75b8be` | `feat(native-calibration)` | wire zero-Python one-click calibration, SHA-256 tamper guard, startup auto-load, and Hub UI |
+| 2026-12-01 | `13fff90` | update | Merge pull request #1 from vibemcpcanvas-del/phase-21-25-v3.4.0 |
+| 2026-12-01 | `d1d52db` | `fix(debug)` | harden K-13 self-calibration fail-closed gates, fix bootstrap dpkg status check, wire 18/18 unified gates |
+| 2026-12-01 | `bb4b709` | `feat(K-13)` | port offline self-calibration & atomic rollback to native Rust adaptive-core |
+| 2026-12-01 | `4f0bc70` | `feat(K-12)` | split pure OS/GUI-free adaptive-core crate into Cargo workspace |
+| 2026-11-30 | `e43d6e4` | `feat(K-15)` | add automated Windows GitHub Release workflow (Stable/RC + SHA256) and codify policies in AGENTS.md |
 | 2026-11-30 | `9ec74f5` | `feat(K-08,K-09)` | lift atomic emergency shutdown to platform-neutral path and add OS parity tests |
 | 2026-11-30 | `615c155` | `fix(K-07)` | eliminate all 7 Linux cross-platform Rust compiler warnings |
 | 2026-11-30 | `1765cab` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
@@ -106,15 +117,4 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 | 2026-11-29 | `8c89282` | `feat` | composable behavior engine + multi-benchmark keystroke mutation |
 | 2026-11-29 | `d837277` | `feat(ar-hub)` | add extensible telemetry and safety gate adapters |
 | 2026-11-28 | `cde9382` | `feat` | connect live Tauri v2 runtime, Win32 I/O, AI assistant settings, and per-project save/export/import |
-| 2026-11-28 | `e3468fe` | `fix(ci)` | install numpy alongside cpu torch to silence stderr warning in pytest |
-| 2026-11-28 | `1feb7fe` | `fix(ci)` | add bundle.icon for MSI bundler and use extra-index-url for pytest |
-| 2026-11-28 | `fdd8b22` | `feat` | add Modern Black Tauri v2 desktop core, motor engine, and CI |
-| 2026-11-28 | `d2a8216` | `feat(phase-06)` | add Blueprint editor, LLM chat assistant, and project CRUD save slots |
-| 2026-11-27 | `0ffa7b9` | update | Phase 05: deliver standalone I/O simulator, IPC, adaptive bridge, and GUI keymap studio |
-| 2026-11-27 | `7d777bb` | update | Phase 04: add user keymaps, encoding handling, replay audit, and delivery docs |
-| 2026-11-27 | `d75b9fa` | update | Phase 03: harden two-track statistical runner and offline CLI |
-| 2026-11-27 | `d329026` | update | Phase 02: modularize adaptive runner and enforce safety gates |
-| 2026-11-27 | `ae80fea` | `feat(phase-01)` | complete baseline audit, mock harness, and characterization tests |
-| 2026-11-27 | `511be2a` | `fix` | anchor /build/ and /dist/ in .gitignore so harness/build is tracked |
-| 2026-11-27 | `9061282` | `chore` | bootstrap Codex harness for adaptive_runner (7월 22일.py) |
 <!-- AUTO-LOG:END -->
