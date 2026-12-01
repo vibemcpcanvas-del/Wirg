@@ -965,3 +965,28 @@ export async function subscribeCollectorState(
     unlisten();
   };
 }
+
+export interface NativeCalibrationReport {
+  artifact_sha256: string;
+  artifact_bytes: number;
+  human_samples_used: number;
+  rejected_synthetic: number;
+  lora_merged: boolean;
+  w2_fit_ms: number;
+  policy_stats: PolicyObservabilityStats;
+}
+
+export async function runNativeCalibration(): Promise<NativeCalibrationReport> {
+  if (!isTauriRuntime()) {
+    return {
+      artifact_sha256: "browser-preview",
+      artifact_bytes: 0,
+      human_samples_used: 0,
+      rejected_synthetic: 0,
+      lora_merged: false,
+      w2_fit_ms: 0,
+      policy_stats: await getMotorPolicyStats(),
+    };
+  }
+  return invoke<NativeCalibrationReport>("run_native_calibration");
+}

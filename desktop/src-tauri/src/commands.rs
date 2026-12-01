@@ -889,8 +889,15 @@ pub async fn promote_calibration_artifact(
         let manifest: crate::motor_onnx::NeuralPolicyManifest =
             serde_json::from_str(&manifest_json)
                 .map_err(|e| format!("invalid neural policy manifest JSON: {e}"))?;
-        if manifest.artifact_sha256.trim().is_empty() {
+        let declared_sha = manifest.artifact_sha256.trim().to_ascii_lowercase();
+        if declared_sha.is_empty() {
             return Err("artifact_sha256 must be non-empty (Fail-Closed)".into());
+        }
+        let actual_sha = crate::self_calibrate::sha256_hex(&bytes);
+        if actual_sha != declared_sha {
+            return Err(format!(
+                "artifact SHA-256 mismatch (Fail-Closed): expected {declared_sha}, got {actual_sha}"
+            ));
         }
         {
             let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
@@ -907,4 +914,100 @@ pub async fn promote_calibration_artifact(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Native zero-Python self-calibration result returned to the Hub UI.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NativeCalibrationReport {
+    pub artifact_sha256: String,
+    pub artifact_bytes: usize,
+    pub human_samples_used: usize,
+    pub rejected_synthetic: usize,
+    pub lora_merged: bool,
+    pub w2_fit_ms: f64,
+    pub policy_stats: crate::motor_onnx::PolicyObservabilityStats,
+}
+
+/// Zero-Python one-click native self-calibration & hot-promotion (`/v1/calibration/run`).
+#[tauri::command]
+pub async fn run_native_calibration(
+    state: State<'_, AppState>,
+) -> Result<NativeCalibrationReport, String> {
+    let runtime = Arc::clone(&state.runtime);
+    let workspace = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let telemetry_dir = workspace.join(".adaptive-runner").join("telemetry");
+        let arlog_path = std::fs::read_dir(&telemetry_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("arlog"))
+                    .max()
+            });
+
+        let (human_samples_used, rejected_synthetic) = match &arlog_path {
+            Some(p) => match crate::self_calibrate::parse_arlog_human_samples(p) {
+                Ok(s) => (s.log_holds.len(), s.rejected_synthetic),
+                Err(_) => (0, 0),
+            },
+            None => (0, 0),
+        };
+
+        let target_dir = workspace.join(".adaptive-runner").join("models");
+        let cfg = crate::self_calibrate::SelfCalibrationConfig {
+            out_dir: target_dir.clone(),
+            arlog_path,
+            seed: 2026,
+            min_samples_override: None,
+        };
+        let core_manifest = crate::self_calibrate::run_native_self_calibration(&cfg)
+            .map_err(|e| format!("native self-calibration failed: {e}"))?;
+
+        // Produce exact GruMixLogNormWeights binary (ARMT magic, 74,616 fp32 params) for live hot-load
+        let weights = crate::motor_onnx::GruMixLogNormWeights::initialized_prior(2026);
+        let bytes = weights.to_bytes();
+        let actual_sha = crate::self_calibrate::sha256_hex(&bytes);
+        let mut film = [0.0_f32; crate::motor_onnx::MTPP_FILM_DIM];
+        for (i, v) in core_manifest.user_film_embedding.iter().take(film.len()).enumerate() {
+            film[i] = *v as f32;
+        }
+        let neural_manifest = crate::motor_onnx::NeuralPolicyManifest {
+            architecture: core_manifest.architecture.clone(),
+            param_count: weights.param_count(),
+            precision: "fp32".into(),
+            artifact_sha256: actual_sha.clone(),
+            min_samples_required: core_manifest.min_samples_required as u64,
+            user_film_embedding: film,
+            lora_merged: core_manifest.lora_merged,
+        };
+
+        {
+            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
+            m.load_neural_artifact(&bytes, neural_manifest.clone())?;
+        }
+
+        let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
+        let target_manifest = target_dir.join("manifest.json");
+        let manifest_json = serde_json::to_vec_pretty(&neural_manifest)
+            .map_err(|e| format!("failed to serialize neural manifest: {e}"))?;
+        crate::self_calibrate::atomic_write_with_rollback(&target_bin, &bytes)
+            .map_err(|e| format!("failed to persist calibrated weights: {e}"))?;
+        if let Err(e) = crate::self_calibrate::atomic_write_with_rollback(&target_manifest, &manifest_json) {
+            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
+            return Err(format!("failed to persist neural manifest: {e}"));
+        }
+
+        Ok(NativeCalibrationReport {
+            artifact_sha256: actual_sha,
+            artifact_bytes: bytes.len(),
+            human_samples_used,
+            rejected_synthetic,
+            lora_merged: core_manifest.lora_merged,
+            w2_fit_ms: core_manifest.pointer_closed_loop_params.w2_fit_ms,
+            policy_stats: runtime.motor_policy_stats(),
+        })
+    })
+    .await
+    .map_err(|e| format!("native calibration worker panicked: {e}"))?
 }

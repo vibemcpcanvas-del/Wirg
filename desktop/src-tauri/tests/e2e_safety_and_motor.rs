@@ -382,3 +382,41 @@ fn v33_secure_atomic_io_and_rt_affinity_e2e() {
     assert!(disable_process_timer_throttling().is_ok());
     assert!(pin_current_thread_to_p_cores().is_ok());
 }
+
+#[test]
+fn native_calibration_weights_sha256_and_hot_load_e2e() {
+    use adaptive_runner_desktop_lib::motor::{HabitCalibration, HumanMotorEngine};
+    use adaptive_runner_desktop_lib::motor_onnx::{GruMixLogNormWeights, NeuralPolicyManifest};
+    use adaptive_runner_desktop_lib::self_calibrate::{
+        atomic_write_with_rollback, rollback_from_prev, sha256_hex,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let weights = GruMixLogNormWeights::initialized_prior(2026);
+    let bytes = weights.to_bytes();
+    let sha = sha256_hex(&bytes);
+    assert_eq!(sha.len(), 64);
+    assert!(bytes.len() < 2 * 1024 * 1024);
+
+    let bin_path = dir.path().join("mtpp_v3_fp32.armtpp");
+    atomic_write_with_rollback(&bin_path, &bytes).expect("write v1");
+    let mut tampered = bytes.clone();
+    tampered[20] ^= 0xFF;
+    assert_ne!(sha256_hex(&tampered), sha);
+
+    // Hot-load valid artifact into live HumanMotorEngine
+    let mut engine = HumanMotorEngine::new(HabitCalibration::default(), 42);
+    let manifest = NeuralPolicyManifest {
+        artifact_sha256: sha.clone(),
+        ..NeuralPolicyManifest::default()
+    };
+    engine
+        .load_neural_artifact(&bytes, manifest)
+        .expect("hot-load valid .armtpp");
+
+    // Atomic overwrite + rollback restores exact SHA-256
+    atomic_write_with_rollback(&bin_path, &tampered).expect("write v2");
+    assert!(rollback_from_prev(&bin_path).expect("rollback"));
+    let restored = std::fs::read(&bin_path).expect("read restored");
+    assert_eq!(sha256_hex(&restored), sha);
+}

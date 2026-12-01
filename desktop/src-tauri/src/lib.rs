@@ -65,7 +65,21 @@ pub fn run() {
     let _ = rt_affinity::disable_process_timer_throttling();
     let workspace = resolve_workspace_root();
     let profiler = Arc::new(HabitProfilerService::initialize(&workspace));
-    let runtime = RunnerRuntime::new(HumanMotorEngine::new(profiler.initial_calibration(), 17));
+    let mut boot_motor = HumanMotorEngine::new(profiler.initial_calibration(), 17);
+    {
+        let model_dir = workspace.join(".adaptive-runner").join("models");
+        let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+        let model_manifest = model_dir.join("manifest.json");
+        if let (Ok(bytes), Ok(m_str)) = (std::fs::read(&model_bin), std::fs::read_to_string(&model_manifest)) {
+            if let Ok(manifest) = serde_json::from_str::<motor_onnx::NeuralPolicyManifest>(&m_str) {
+                let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
+                if !expected.is_empty() && self_calibrate::sha256_hex(&bytes) == expected {
+                    let _ = boot_motor.load_neural_artifact(&bytes, manifest);
+                }
+            }
+        }
+    }
+    let runtime = RunnerRuntime::new(boot_motor);
     // Default to manual CAPS_LOCK arm/pause control so clicking or moving to target windows does not auto-pause.
     runtime.set_auto_pause_on_human_input(false);
     let state = AppState {
@@ -219,6 +233,7 @@ pub fn run() {
             commands::hub_health,
             commands::get_motor_policy_stats,
             commands::promote_calibration_artifact,
+            commands::run_native_calibration,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Adaptive Runner desktop");
