@@ -480,10 +480,11 @@ pub fn rollback_from_prev(target: &Path) -> Result<bool, CalibrationError> {
     if !prev.exists() {
         return Ok(false);
     }
+    let data = fs::read(&prev)?;
     let tmp = append_extension(target, "rollback.tmp");
-    fs::copy(&prev, &tmp)?;
     {
-        let fh = File::open(&tmp)?;
+        let mut fh = File::create(&tmp)?;
+        fh.write_all(&data)?;
         fh.sync_all()?;
     }
     fs::rename(&tmp, target)?;
