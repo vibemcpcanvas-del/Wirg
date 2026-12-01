@@ -1018,3 +1018,87 @@ export async function checkCalibrationDrift(): Promise<DriftReport> {
   }
   return invoke<DriftReport>("check_calibration_drift");
 }
+
+export interface IntegrityTelemetry {
+  intervals: number[];
+  actions: string[];
+  feeder_statuses: string[];
+  lock_jitter: number[];
+  step_jitter: number[];
+  model_values: number[];
+  key_distances?: number[];
+  dwells_ms?: number[];
+}
+
+export interface IntegrityReport {
+  periodic_collapse: boolean;
+  fixed_035_artifact: boolean;
+  entropy_collapse: boolean;
+  missing_stale_rate: number;
+  max_lock_step_jitter: number;
+  model_divergence: boolean;
+  trip: boolean;
+  reasons: string[];
+}
+
+export interface PointerStep {
+  dx: number;
+  dy: number;
+  delay_ms: number;
+}
+
+export interface KeystrokeSampleInput {
+  key: string;
+  dwell_ms: number;
+  flight_ms: number;
+}
+
+export async function triggerHumanOverride(): Promise<RuntimeSnapshot> {
+  if (!isTauriRuntime()) {
+    return getRuntimeSnapshot();
+  }
+  return invoke<RuntimeSnapshot>("trigger_human_override");
+}
+
+export async function evaluateCadenceGuard(
+  telemetry: IntegrityTelemetry
+): Promise<IntegrityReport> {
+  if (!isTauriRuntime()) {
+    return {
+      periodic_collapse: false,
+      fixed_035_artifact: false,
+      entropy_collapse: false,
+      missing_stale_rate: 0,
+      max_lock_step_jitter: 0,
+      model_divergence: false,
+      trip: false,
+      reasons: [],
+    };
+  }
+  return invoke<IntegrityReport>("evaluate_cadence_guard", { telemetry });
+}
+
+export async function recordHabitCalibration(
+  samples: KeystrokeSampleInput[]
+): Promise<HabitCalibration> {
+  if (!isTauriRuntime()) {
+    const status = await getProfilerStatus();
+    return status.keyboard_calibration;
+  }
+  return invoke<HabitCalibration>("record_habit_calibration", { samples });
+}
+
+export async function previewMouseTrajectory(
+  targetDx: number,
+  targetDy: number,
+  durationMs: number
+): Promise<PointerStep[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<PointerStep[]>("preview_mouse_trajectory", {
+    targetDx,
+    targetDy,
+    durationMs,
+  });
+}

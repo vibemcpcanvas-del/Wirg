@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 DEFAULT_WATCHER_BASE_URL = "http://127.0.0.1:8000"
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 @dataclass(frozen=True)
@@ -42,8 +51,11 @@ class HttpWatcherGateAdapter:
         evaluator: Callable[[dict[str, Any]], GateDecision] | None = None,
         opener: Callable[..., object] | None = None,
     ) -> None:
+        cleaned = base_url.strip().rstrip("/")
+        if not _is_loopback_http_url(cleaned):
+            raise ValueError(f"watcher base_url must target loopback only (Fail-Closed): {base_url!r}")
         self.gate_id = gate_id
-        self.base_url = base_url.rstrip("/")
+        self.base_url = cleaned
         self.timeout_seconds = float(timeout_seconds)
         self.use_cloud = bool(use_cloud)
         self.use_onnx = bool(use_onnx)

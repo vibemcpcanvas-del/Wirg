@@ -629,6 +629,10 @@ export default function App() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    if (running) {
+      setErrorText("실행 중에는 프로젝트를 불러올 수 없습니다. 먼저 Pause해 주세요.");
+      return;
+    }
     try {
       const rawJson = await file.text();
       const imported = await importProjectJson(rawJson);

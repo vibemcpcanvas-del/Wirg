@@ -890,6 +890,14 @@ pub async fn promote_calibration_artifact(
     let workspace = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let src = std::path::PathBuf::from(artifact_path.trim());
+        if src.extension().and_then(|s| s.to_str()) != Some("armtpp") {
+            return Err("artifact_path must have .armtpp extension (Fail-Closed)".into());
+        }
+        let meta = std::fs::metadata(&src)
+            .map_err(|e| format!("failed to stat artifact: {e}"))?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err("artifact exceeds 16 MiB safety limit (Fail-Closed)".into());
+        }
         let bytes = std::fs::read(&src).map_err(|e| format!("failed to read artifact: {e}"))?;
         let manifest: crate::motor_onnx::NeuralPolicyManifest =
             serde_json::from_str(&manifest_json)
@@ -911,10 +919,12 @@ pub async fn promote_calibration_artifact(
         let target_dir = workspace.join(".adaptive-runner").join("models");
         let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
         let target_manifest = target_dir.join("manifest.json");
-        crate::security_io::write_secure_atomic(&target_bin, &bytes)
+        crate::self_calibrate::atomic_write_with_rollback(&target_bin, &bytes)
             .map_err(|e| format!("failed to persist artifact: {e}"))?;
-        crate::security_io::write_secure_atomic(&target_manifest, manifest_json.as_bytes())
-            .map_err(|e| format!("failed to persist manifest: {e}"))?;
+        if let Err(e) = crate::self_calibrate::atomic_write_with_rollback(&target_manifest, manifest_json.as_bytes()) {
+            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
+            return Err(format!("failed to persist manifest: {e}"));
+        }
         Ok(runtime.motor_policy_stats())
     })
     .await
@@ -1048,6 +1058,28 @@ pub async fn rollback_calibration_artifact(
         let model_dir = workspace.join(".adaptive-runner").join("models");
         let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
         let model_manifest = model_dir.join("manifest.json");
+        let prev_bin = model_bin.with_extension("armtpp.prev");
+        let prev_manifest = model_manifest.with_extension("json.prev");
+
+        if !prev_bin.exists() || !prev_manifest.exists() {
+            return Err("no previous calibration backup (.prev) available to restore".into());
+        }
+
+        // Pre-validate .prev pair BEFORE mutating live model files (Fail-Closed).
+        let bytes = std::fs::read(&prev_bin)
+            .map_err(|e| format!("failed to read .prev artifact: {e}"))?;
+        let m_str = std::fs::read_to_string(&prev_manifest)
+            .map_err(|e| format!("failed to read .prev manifest: {e}"))?;
+        let manifest: crate::motor_onnx::NeuralPolicyManifest = serde_json::from_str(&m_str)
+            .map_err(|e| format!(".prev manifest JSON invalid: {e}"))?;
+
+        let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
+        let actual = crate::self_calibrate::sha256_hex(&bytes);
+        if expected.is_empty() || actual != expected {
+            return Err(".prev artifact failed SHA-256 verification (Fail-Closed)".into());
+        }
+        crate::motor_onnx::GruMixLogNormWeights::from_bytes(&bytes)
+            .map_err(|e| format!(".prev artifact weights invalid (Fail-Closed): {e}"))?;
 
         let rolled_bin = crate::self_calibrate::rollback_from_prev(&model_bin)
             .map_err(|e| format!("failed to roll back artifact binary: {e}"))?;
@@ -1055,19 +1087,6 @@ pub async fn rollback_calibration_artifact(
             .map_err(|e| format!("failed to roll back manifest: {e}"))?;
         if !rolled_bin || !rolled_manifest {
             return Err("no previous calibration backup (.prev) available to restore".into());
-        }
-
-        let bytes = std::fs::read(&model_bin)
-            .map_err(|e| format!("failed to read restored artifact: {e}"))?;
-        let m_str = std::fs::read_to_string(&model_manifest)
-            .map_err(|e| format!("failed to read restored manifest: {e}"))?;
-        let manifest: crate::motor_onnx::NeuralPolicyManifest = serde_json::from_str(&m_str)
-            .map_err(|e| format!("restored manifest JSON invalid: {e}"))?;
-
-        let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
-        let actual = crate::self_calibrate::sha256_hex(&bytes);
-        if expected.is_empty() || actual != expected {
-            return Err("restored .prev artifact failed SHA-256 verification (Fail-Closed)".into());
         }
 
         {

@@ -5,6 +5,8 @@ import {
   checkCalibrationDrift,
   collectorStatus,
   type DriftReport,
+  hubHealth,
+  type HubHealthResponse,
   rollbackCalibrationArtifact,
   runNativeCalibration,
   type NativeCalibrationReport,
@@ -27,6 +29,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
   const [calBusy, setCalBusy] = useState(false);
   const [calNote, setCalNote] = useState<{ text: string; isError: boolean } | null>(null);
   const [drift, setDrift] = useState<DriftReport | null>(null);
+  const [health, setHealth] = useState<HubHealthResponse | null>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -41,6 +44,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
     };
     const refreshDrift = () => {
       checkCalibrationDrift().then((d) => { if (!disposed) setDrift(d); }).catch(() => {});
+      hubHealth().then((h) => { if (!disposed) setHealth(h); }).catch(() => {});
     };
     collectorStatus().then(apply).catch(() => {});
     refreshDrift();
@@ -156,6 +160,16 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
           Barrier: <strong className="text-zinc-200">{gateLabel}</strong> · Human:{" "}
           <strong className="text-emerald-300">{collector?.keyboard_samples ?? 0}</strong> ·
           Blocked Synthetic: <strong className="text-zinc-300">{rejectedTotal}</strong>
+          {health && (
+            <>
+              {" "}· Motor:{" "}
+              <strong className={health.motor_stats.circuit_open ? "text-rose-300" : "text-zinc-200"}>
+                {health.motor_stats.circuit_open
+                  ? "CB OPEN"
+                  : `N:${health.motor_stats.neural_calls}/F:${health.motor_stats.fallback_calls} (${health.motor_stats.last_latency_us}µs)`}
+              </strong>
+            </>
+          )}
         </span>
       </div>
       <div className="flex items-center gap-2">

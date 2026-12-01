@@ -358,6 +358,12 @@
           },
           "provenance_stats": {
             "$ref": "#/components/schemas/ProvenanceStats"
+          },
+          "rotated_archive_count": {
+            "type": "integer"
+          },
+          "state_seq": {
+            "type": "integer"
           }
         }
       },
@@ -434,6 +440,77 @@
             "items": {
               "$ref": "#/components/schemas/HubModuleSummary"
             }
+          },
+          "state_seq": {
+            "type": "integer"
+          }
+        }
+      },
+      "NativeCalibrationReport": {
+        "type": "object",
+        "required": [
+          "artifact_sha256",
+          "artifact_bytes",
+          "human_samples_used",
+          "rejected_synthetic",
+          "lora_merged",
+          "w2_fit_ms",
+          "policy_stats"
+        ],
+        "properties": {
+          "artifact_sha256": {
+            "type": "string"
+          },
+          "artifact_bytes": {
+            "type": "integer"
+          },
+          "human_samples_used": {
+            "type": "integer"
+          },
+          "rejected_synthetic": {
+            "type": "integer"
+          },
+          "lora_merged": {
+            "type": "boolean"
+          },
+          "w2_fit_ms": {
+            "type": "number"
+          },
+          "policy_stats": {
+            "$ref": "#/components/schemas/PolicyObservabilityStats"
+          }
+        }
+      },
+      "DriftReport": {
+        "type": "object",
+        "required": [
+          "psi_ln",
+          "status",
+          "baseline_n",
+          "candidate_n",
+          "recommendation"
+        ],
+        "properties": {
+          "psi_ln": {
+            "type": "number"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "insufficient_data",
+              "stable",
+              "warn",
+              "halt_drift"
+            ]
+          },
+          "baseline_n": {
+            "type": "integer"
+          },
+          "candidate_n": {
+            "type": "integer"
+          },
+          "recommendation": {
+            "type": "string"
           }
         }
       }
