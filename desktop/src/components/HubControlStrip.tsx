@@ -3,6 +3,7 @@ import {
   collectorPause,
   collectorStart,
   collectorStatus,
+  rollbackCalibrationArtifact,
   runNativeCalibration,
   type NativeCalibrationReport,
   subscribeCollectorState,
@@ -56,6 +57,19 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
       setCalNote(`Calibrated (${report.artifact_sha256.slice(0, 8)} · W2 ${report.w2_fit_ms.toFixed(1)}ms)`);
     } catch {
       setCalNote("Calibration failed");
+    } finally {
+      setCalBusy(false);
+    }
+  };
+
+  const handleRollback = async () => {
+    if (calBusy) return;
+    setCalBusy(true);
+    try {
+      await rollbackCalibrationArtifact();
+      setCalNote("Rolled back to .prev");
+    } catch {
+      setCalNote("No .prev backup");
     } finally {
       setCalBusy(false);
     }
@@ -123,6 +137,14 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
           className="rounded border border-emerald-800/70 bg-emerald-950/60 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-50"
         >
           {calBusy ? "Calibrating..." : "Auto-Calibrate"}
+        </button>
+        <button
+          type="button"
+          disabled={calBusy}
+          onClick={handleRollback}
+          className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+        >
+          Rollback
         </button>
         <button
           type="button"

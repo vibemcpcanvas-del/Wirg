@@ -356,6 +356,37 @@ pub fn identify_pointer_isoc_params(trials: &[PointerTrial]) -> Result<PointerCl
     })
 }
 
+/// Empirical-Bayes shrinkage posterior of a user's log-hold and log-down-down cadence.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct KeystrokePosterior {
+    pub mu_h: f64,
+    pub sd_h: f64,
+    pub mu_dd: f64,
+    pub sd_dd: f64,
+    pub shrinkage: f64,
+}
+
+/// Computes bounded Empirical-Bayes posterior statistics from verified human log-timing samples.
+pub fn compute_keystroke_posterior(log_holds: &[f64], log_dds: &[f64]) -> KeystrokePosterior {
+    let prior_h_mu = -2.25_f64;
+    let prior_h_sd = 0.25_f64;
+    let prior_dd_mu = -1.85_f64;
+    let prior_dd_sd = 0.35_f64;
+
+    let (mu_h, sd_h) = mean_and_std(log_holds);
+    let (mu_dd, sd_dd) = mean_and_std(log_dds);
+    let n = log_holds.iter().filter(|v| v.is_finite()).count() as f64;
+    let shrink = n / (n + 25.0);
+
+    KeystrokePosterior {
+        mu_h: (prior_h_mu + shrink * (mu_h - prior_h_mu)).clamp(-3.5, -0.7),
+        sd_h: (prior_h_sd + shrink * (sd_h - prior_h_sd)).clamp(0.06, 0.75),
+        mu_dd: (prior_dd_mu + shrink * (mu_dd - prior_dd_mu)).clamp(-3.2, -0.3),
+        sd_dd: (prior_dd_sd + shrink * (sd_dd - prior_dd_sd)).clamp(0.08, 0.90),
+        shrinkage: shrink,
+    }
+}
+
 fn mean_and_std(xs: &[f64]) -> (f64, f64) {
     let finite: Vec<f64> = xs.iter().copied().filter(|v| v.is_finite()).collect();
     if finite.is_empty() {

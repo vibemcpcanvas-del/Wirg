@@ -212,6 +212,30 @@
           }
         }
       }
+    },
+    "/v1/calibration/rollback": {
+      "post": {
+        "operationId": "rollback_calibration_artifact",
+        "tags": [
+          "Calibration"
+        ],
+        "summary": "Atomically restore previous .prev calibration artifact with Fail-Closed SHA-256 verification",
+        "responses": {
+          "200": {
+            "description": "Previous calibration artifact restored and hot-loaded"
+          },
+          "400": {
+            "description": "No valid .prev backup or SHA-256 mismatch",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

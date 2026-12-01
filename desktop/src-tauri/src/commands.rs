@@ -946,11 +946,11 @@ pub async fn run_native_calibration(
                     .max()
             });
 
-        let (human_samples_used, rejected_synthetic) = match &arlog_path {
-            Some(p) => match crate::self_calibrate::parse_arlog_human_samples(p) {
-                Ok(s) => (s.log_holds.len(), s.rejected_synthetic),
-                Err(_) => (0, 0),
-            },
+        let parsed_samples = arlog_path
+            .as_ref()
+            .and_then(|p| crate::self_calibrate::parse_arlog_human_samples(p).ok());
+        let (human_samples_used, rejected_synthetic) = match &parsed_samples {
+            Some(s) => (s.log_holds.len(), s.rejected_synthetic),
             None => (0, 0),
         };
 
@@ -964,8 +964,22 @@ pub async fn run_native_calibration(
         let core_manifest = crate::self_calibrate::run_native_self_calibration(&cfg)
             .map_err(|e| format!("native self-calibration failed: {e}"))?;
 
-        // Produce exact GruMixLogNormWeights binary (ARMT magic, 74,616 fp32 params) for live hot-load
-        let weights = crate::motor_onnx::GruMixLogNormWeights::initialized_prior(2026);
+        // Produce exact GruMixLogNormWeights binary (ARMT magic, 74,616 fp32 params) adapted to human posterior
+        let mut weights = crate::motor_onnx::GruMixLogNormWeights::initialized_prior(2026);
+        if let Some(samples) = &parsed_samples {
+            if !samples.log_holds.is_empty() {
+                let post = crate::self_calibrate::compute_keystroke_posterior(
+                    &samples.log_holds,
+                    &samples.log_dds,
+                );
+                weights.adapt_timing_head_from_posterior(
+                    post.mu_h as f32,
+                    post.mu_dd as f32,
+                    post.sd_h as f32,
+                    post.sd_dd as f32,
+                );
+            }
+        }
         let bytes = weights.to_bytes();
         let actual_sha = crate::self_calibrate::sha256_hex(&bytes);
         let mut film = [0.0_f32; crate::motor_onnx::MTPP_FILM_DIM];
@@ -1010,4 +1024,47 @@ pub async fn run_native_calibration(
     })
     .await
     .map_err(|e| format!("native calibration worker panicked: {e}"))?
+}
+
+/// One-click atomic rollback to `.prev` verified calibration artifact (`/v1/calibration/rollback`).
+#[tauri::command]
+pub async fn rollback_calibration_artifact(
+    state: State<'_, AppState>,
+) -> Result<crate::motor_onnx::PolicyObservabilityStats, String> {
+    let runtime = Arc::clone(&state.runtime);
+    let workspace = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let model_dir = workspace.join(".adaptive-runner").join("models");
+        let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+        let model_manifest = model_dir.join("manifest.json");
+
+        let rolled_bin = crate::self_calibrate::rollback_from_prev(&model_bin)
+            .map_err(|e| format!("failed to roll back artifact binary: {e}"))?;
+        let rolled_manifest = crate::self_calibrate::rollback_from_prev(&model_manifest)
+            .map_err(|e| format!("failed to roll back manifest: {e}"))?;
+        if !rolled_bin || !rolled_manifest {
+            return Err("no previous calibration backup (.prev) available to restore".into());
+        }
+
+        let bytes = std::fs::read(&model_bin)
+            .map_err(|e| format!("failed to read restored artifact: {e}"))?;
+        let m_str = std::fs::read_to_string(&model_manifest)
+            .map_err(|e| format!("failed to read restored manifest: {e}"))?;
+        let manifest: crate::motor_onnx::NeuralPolicyManifest = serde_json::from_str(&m_str)
+            .map_err(|e| format!("restored manifest JSON invalid: {e}"))?;
+
+        let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
+        let actual = crate::self_calibrate::sha256_hex(&bytes);
+        if expected.is_empty() || actual != expected {
+            return Err("restored .prev artifact failed SHA-256 verification (Fail-Closed)".into());
+        }
+
+        {
+            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
+            m.load_neural_artifact(&bytes, manifest)?;
+        }
+        Ok(runtime.motor_policy_stats())
+    })
+    .await
+    .map_err(|e| format!("rollback worker panicked: {e}"))?
 }

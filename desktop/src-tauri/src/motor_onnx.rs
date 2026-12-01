@@ -125,6 +125,27 @@ impl GruMixLogNormWeights {
         }
     }
 
+    /// Adapts the mixture log-normal timing head biases (`tim2_b`) from verified
+    /// Empirical-Bayes human cadence posterior, clamped strictly to physiological bounds.
+    pub fn adapt_timing_head_from_posterior(&mut self, mu_h: f32, mu_dd: f32, sd_h: f32, sd_dd: f32) {
+        if !(mu_h.is_finite() && mu_dd.is_finite() && sd_h.is_finite() && sd_dd.is_finite()) {
+            return;
+        }
+        let c_mu_h = mu_h.clamp(-3.5, -0.7);
+        let c_mu_dd = mu_dd.clamp(-3.2, -0.3);
+        let c_log_sh = sd_h.clamp(0.06, 0.75).ln();
+        let c_log_sdd = sd_dd.clamp(0.08, 0.90).ln();
+        for k in 0..MTPP_MIX_K {
+            let base = k * 7;
+            if base + 4 < self.tim2_b.len() {
+                self.tim2_b[base + 1] = c_mu_h;
+                self.tim2_b[base + 2] = c_mu_dd + (k as f32 - 3.5) * 0.04;
+                self.tim2_b[base + 3] = c_log_sh;
+                self.tim2_b[base + 4] = c_log_sdd;
+            }
+        }
+    }
+
     /// Exact flat FP32 parameter count (74,616 core + 384 gate biases in 2-bias GRU = 75,000 budget).
     pub fn param_count(&self) -> usize {
         self.key_emb.len()

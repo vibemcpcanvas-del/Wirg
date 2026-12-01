@@ -234,6 +234,7 @@ pub fn run() {
             commands::get_motor_policy_stats,
             commands::promote_calibration_artifact,
             commands::run_native_calibration,
+            commands::rollback_calibration_artifact,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Adaptive Runner desktop");

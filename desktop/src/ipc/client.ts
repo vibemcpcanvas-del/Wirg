@@ -990,3 +990,10 @@ export async function runNativeCalibration(): Promise<NativeCalibrationReport> {
   }
   return invoke<NativeCalibrationReport>("run_native_calibration");
 }
+
+export async function rollbackCalibrationArtifact(): Promise<PolicyObservabilityStats> {
+  if (!isTauriRuntime()) {
+    return getMotorPolicyStats();
+  }
+  return invoke<PolicyObservabilityStats>("rollback_calibration_artifact");
+}
