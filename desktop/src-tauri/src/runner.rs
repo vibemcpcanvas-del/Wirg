@@ -1153,7 +1153,6 @@ impl RunnerRuntime {
         // press-to-press contract. The loop polling timestamp is intentionally not used here.
         let mut prev_press_at: Option<Instant> = None;
         let mut prev_dwell_ms: Option<u32> = None;
-        let mut prev_dispatched_key: Option<String> = None;
         {
             let mut engine = self
                 .behavior_engine
@@ -1300,7 +1299,7 @@ impl RunnerRuntime {
 
             let (dwell_ms, flight_ms, rollover_ms) = {
                 let mut m = self.motor.lock().unwrap_or_else(|e| e.into_inner());
-                m.sample_key_timing(&key, prev_dispatched_key.as_deref())
+                m.sample_key_timing(&key, None)
             };
 
             if let Some(GateDecision::Halt { source, reason, .. }) = self.evaluate_safety_gate() {
@@ -1412,7 +1411,6 @@ impl RunnerRuntime {
                     }
                     prev_press_at = Some(press_started_at);
                     prev_dwell_ms = Some(dwell_ms);
-                    prev_dispatched_key = Some(key.clone());
                     if let DispatchSource::InputRule(rule_idx) = source {
                         last_fired.insert(rule_idx, Instant::now());
                         if let Some((selected_idx, next_cursor)) = selected_key_cursor {
