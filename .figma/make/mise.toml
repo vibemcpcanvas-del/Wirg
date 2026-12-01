@@ -1,0 +1,4 @@
+# Auto-generated during Figma make bootstrap because this project shipped no mise config.
+[tools]
+python = "3.11"
+rust = "1.95"
