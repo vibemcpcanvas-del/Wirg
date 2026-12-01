@@ -46,7 +46,9 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Pure core unit tests (GTK-free, zero warnings)
-        run: RUSTFLAGS="-D warnings" cargo test -p adaptive-core
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p adaptive-core
       - name: Rust unit & integration tests
         working-directory: desktop/src-tauri
         run: cargo test
@@ -74,7 +76,9 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Pure core unit tests (GTK-free, zero warnings)
-        run: RUSTFLAGS="-D warnings" cargo test -p adaptive-core
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p adaptive-core
       - name: Rust unit & integration tests
         working-directory: desktop/src-tauri
         run: cargo test
