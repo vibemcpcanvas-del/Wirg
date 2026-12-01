@@ -41,14 +41,15 @@ if command -v apt-get >/dev/null 2>&1; then
   )
   MISSING=()
   for p in "${PKGS[@]}"; do
-    if ! dpkg -s "$p" >/dev/null 2>&1; then
+    if ! dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx "install ok installed"; then
       MISSING+=("$p")
     fi
   done
   if [ "${#MISSING[@]}" -gt 0 ]; then
     echo "Installing missing apt packages: ${MISSING[*]}"
     sudo apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${MISSING[@]}"
+    sudo apt-get -f install -y -qq
+    sudo apt-get install -y -qq "${MISSING[@]}"
   else
     echo "All required apt packages already installed."
   fi

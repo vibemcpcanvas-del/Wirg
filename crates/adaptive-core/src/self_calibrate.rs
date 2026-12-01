@@ -228,8 +228,15 @@ pub fn parse_arlog_human_samples(arlog_path: &Path) -> Result<ArlogHumanSamples,
             .or_else(|| payload.get("origin"))
             .or_else(|| payload.get("source"))
             .and_then(Value::as_str)
-            .unwrap_or("human_verified");
-        if origin.eq_ignore_ascii_case("synthetic") {
+            .unwrap_or("human_verified")
+            .trim()
+            .to_ascii_lowercase();
+        let flagged_synthetic = rec
+            .get("is_synthetic")
+            .or_else(|| payload.get("is_synthetic"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if flagged_synthetic || origin.contains("synthetic") {
             out.rejected_synthetic += 1;
             continue;
         }
@@ -239,7 +246,7 @@ pub fn parse_arlog_human_samples(arlog_path: &Path) -> Result<ArlogHumanSamples,
                 let h = payload.get("dwell_ms").and_then(Value::as_f64).unwrap_or(0.0);
                 let f = payload.get("flight_ms").and_then(Value::as_f64).unwrap_or(0.0);
                 let dd = h + f;
-                if (15.0..=1500.0).contains(&h) && (12.0..=4000.0).contains(&dd) {
+                if h.is_finite() && f.is_finite() && (15.0..=1500.0).contains(&h) && (12.0..=4000.0).contains(&dd) {
                     out.log_holds.push((h / 1000.0).ln());
                     out.log_dds.push((dd / 1000.0).ln());
                 }
@@ -248,7 +255,7 @@ pub fn parse_arlog_human_samples(arlog_path: &Path) -> Result<ArlogHumanSamples,
                 let dist = payload.get("distance_px").and_then(Value::as_f64).unwrap_or(0.0);
                 let width = payload.get("target_width_px").and_then(Value::as_f64).unwrap_or(0.0);
                 let dur = payload.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
-                if dist >= 10.0 && width >= 4.0 && (30.0..=4000.0).contains(&dur) {
+                if dist.is_finite() && width.is_finite() && dur.is_finite() && dist >= 10.0 && width >= 4.0 && (30.0..=4000.0).contains(&dur) {
                     out.pointer_trials.push(PointerTrial {
                         distance_px: dist,
                         target_width_px: width,
@@ -282,6 +289,19 @@ pub fn identify_pointer_isoc_params(trials: &[PointerTrial]) -> Result<PointerCl
         return Err(CalibrationError::InsufficientData {
             reason: "pointer trials slice is empty".into(),
         });
+    }
+    for t in trials {
+        if !t.distance_px.is_finite()
+            || !t.target_width_px.is_finite()
+            || !t.duration_ms.is_finite()
+            || t.distance_px <= 0.0
+            || t.target_width_px <= 0.0
+            || t.duration_ms <= 0.0
+        {
+            return Err(CalibrationError::InsufficientData {
+                reason: "pointer trial contains non-finite or non-positive measurements".into(),
+            });
+        }
     }
 
     let mut best_d = 7.2_f64;
@@ -337,12 +357,13 @@ pub fn identify_pointer_isoc_params(trials: &[PointerTrial]) -> Result<PointerCl
 }
 
 fn mean_and_std(xs: &[f64]) -> (f64, f64) {
-    if xs.is_empty() {
+    let finite: Vec<f64> = xs.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
         return (0.0, 1.0);
     }
-    let n = xs.len() as f64;
-    let mean = xs.iter().sum::<f64>() / n;
-    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+    let n = finite.len() as f64;
+    let mean = finite.iter().sum::<f64>() / n;
+    let var = finite.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
     (mean, var.sqrt().max(1e-4))
 }
 
@@ -537,7 +558,10 @@ pub fn run_native_self_calibration(
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     atomic_write_with_rollback(&model_path, &blob)?;
-    atomic_write_with_rollback(&manifest_path, &manifest_bytes)?;
+    if let Err(err) = atomic_write_with_rollback(&manifest_path, &manifest_bytes) {
+        let _ = rollback_from_prev(&model_path);
+        return Err(err);
+    }
     Ok(manifest)
 }
 
@@ -638,5 +662,53 @@ mod tests {
         let restored: CalibrationManifest =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(restored.artifact_sha256, m1.artifact_sha256);
+    }
+
+    #[test]
+    fn sha256_matches_block_boundary_lengths() {
+        let vectors = [
+            (55usize, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+            (56usize, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+            (63usize, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+            (64usize, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+            (128usize, "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"),
+        ];
+        for (len, expected) in vectors {
+            let input = vec![b'a'; len];
+            assert_eq!(sha256_hex(&input), expected, "SHA-256 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn pointer_isoc_rejects_nan_inf_and_non_positive_trials_fail_closed() {
+        let bad_cases = [
+            PointerTrial { distance_px: f64::NAN, target_width_px: 32.0, duration_ms: 400.0 },
+            PointerTrial { distance_px: 200.0, target_width_px: 0.0, duration_ms: 400.0 },
+            PointerTrial { distance_px: 200.0, target_width_px: 32.0, duration_ms: f64::INFINITY },
+            PointerTrial { distance_px: -10.0, target_width_px: 32.0, duration_ms: 400.0 },
+        ];
+        for bad in bad_cases {
+            assert!(identify_pointer_isoc_params(&[bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn arlog_parser_blocks_evasion_variants_of_synthetic_tags() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("evasion.arlog");
+        let content = concat!(
+            r#"ARLOG1|1|abcd|{"stream":"habit_key","origin":" Synthetic ","payload":{"dwell_ms":90.0,"flight_ms":40.0}}"#, "
+",
+            r#"ARLOG1|2|abcd|{"stream":"habit_key","payload":{"source":"synthetic_v2","dwell_ms":90.0,"flight_ms":40.0}}"#, "
+",
+            r#"ARLOG1|3|abcd|{"stream":"habit_key","payload":{"is_synthetic":true,"dwell_ms":90.0,"flight_ms":40.0}}"#, "
+",
+            r#"ARLOG1|4|abcd|{"stream":"habit_key","origin":"human_verified","payload":{"dwell_ms":95.0,"flight_ms":45.0}}"#, "
+",
+        );
+        fs::write(&path, content).unwrap();
+        let samples = parse_arlog_human_samples(&path).unwrap();
+        assert_eq!(samples.rejected_synthetic, 3);
+        assert_eq!(samples.log_holds.len(), 1);
     }
 }

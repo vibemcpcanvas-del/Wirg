@@ -35,6 +35,8 @@ def main() -> int:
         ("Phase 15-16 Final E2E", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_phase15_16_v3_e2e.py", "-v"], ROOT),
         ("Phase 17-20 v3.3 Hub", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_phase17_20_v3_3.py", "-v"], ROOT),
         ("Phase 21-25 v3.4 Hardening", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_phase21_25_v3_4.py", "-v"], ROOT),
+        ("K-12 Workspace Boundary", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_k12_workspace_boundary.py", "-v"], ROOT),
+        ("K-13 Native Self-Calibration", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_k13_native_self_calibration.py", "-v"], ROOT),
         ("ISOC Pointer Calibration", [py, "scripts/calibrate_pointer_isoc.py", "--self-check"], ROOT),
         ("Offline Statistical Gate", [py, "scripts/eval_v3_gate.py", "--self-check"], ROOT),
         ("MTPP Trainer Self-Check", [py, "-m", "adaptive_runner.train_mtpp", "--self-check"], ROOT),
