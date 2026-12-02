@@ -296,4 +296,71 @@ mod tests {
         assert_eq!(barrier.stats.rejected_synthetic_software, 1);
         assert_eq!(barrier.stats.rejected_synthetic_hid, 1);
     }
+
+    #[test]
+    fn draining_watchdog_recovers_when_synthetic_key_up_is_lost() {
+        let mut barrier = ProvenanceBarrier::default();
+        let human = EventProvenance::HumanPhysical { device_handle: 7 };
+
+        barrier.on_runner_armed(1000);
+        barrier.on_synthetic_key_down(1010);
+        barrier.on_runner_disarmed(1050);
+        assert_eq!(barrier.state(), CollectorGateState::Draining);
+
+        // Before DRAINING_WATCHDOG_MS (1500ms) since last_synthetic_ms (1050), stays Draining & blocks.
+        assert_eq!(barrier.effective_state(2549), CollectorGateState::Draining);
+        assert!(barrier.admit_key_event(human, "a", true, 2549).is_none());
+
+        // At >= DRAINING_WATCHDOG_MS (1050 + 1500 = 2550), watchdog recovers and admits human input with gap.
+        assert_eq!(barrier.effective_state(2550), CollectorGateState::HumanCollectable);
+        let ok = barrier.admit_key_event(human, "a", true, 2550).unwrap();
+        assert!(ok.after_gap());
+        assert_eq!(barrier.state(), CollectorGateState::HumanCollectable);
+    }
+
+    #[test]
+    fn zero_device_handle_human_event_rejected_fail_closed() {
+        let mut barrier = ProvenanceBarrier::default();
+        let spoofed = EventProvenance::HumanPhysical { device_handle: 0 };
+        assert!(barrier.admit_key_event(spoofed, "d", true, 1000).is_none());
+        assert!(!barrier.admit_mouse_event(spoofed, 1010));
+        assert_eq!(barrier.stats.admitted_human_events, 0);
+        assert_eq!(barrier.stats.rejected_synthetic_software, 2);
+    }
+
+    #[test]
+    fn mouse_events_blocked_during_armed_and_cooldown_then_admitted() {
+        let mut barrier = ProvenanceBarrier::default();
+        let human = EventProvenance::HumanPhysical { device_handle: 99 };
+
+        assert!(barrier.admit_mouse_event(human, 1000));
+        barrier.on_runner_armed(2000);
+        assert!(!barrier.admit_mouse_event(human, 2010));
+        assert!(!barrier.admit_mouse_event(EventProvenance::SyntheticSoftware, 2020));
+        assert!(!barrier.admit_mouse_event(EventProvenance::SyntheticHidAdapter, 2030));
+
+        barrier.on_runner_disarmed(2100);
+        assert!(!barrier.admit_mouse_event(human, 2599));
+        assert!(barrier.admit_mouse_event(human, 2600));
+        assert_eq!(barrier.stats.admitted_human_events, 2);
+        assert_eq!(barrier.stats.rejected_synthetic_software, 1);
+        assert_eq!(barrier.stats.rejected_synthetic_hid, 1);
+    }
+
+    #[test]
+    fn emergency_release_clears_in_flight_synthetic_keys_and_enforces_cooldown() {
+        let mut barrier = ProvenanceBarrier::default();
+        let human = EventProvenance::HumanPhysical { device_handle: 11 };
+
+        barrier.on_runner_armed(1000);
+        barrier.on_synthetic_key_down(1010);
+        barrier.on_synthetic_key_down(1020);
+        barrier.on_emergency_release_all(1050);
+        assert_eq!(barrier.state(), CollectorGateState::DisarmedClean);
+
+        assert!(barrier.admit_key_event(human, "q", true, 1549).is_none());
+        let ok = barrier.admit_key_event(human, "q", true, 1550).unwrap();
+        assert!(ok.after_gap());
+        assert_eq!(barrier.state(), CollectorGateState::HumanCollectable);
+    }
 }

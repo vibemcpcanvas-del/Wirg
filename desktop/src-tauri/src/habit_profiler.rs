@@ -1132,4 +1132,100 @@ mod tests {
         assert_eq!(series.thresholds.robotic_risk_max, 0.70);
         assert!(series.log_stats.record_count >= 12);
     }
+
+    #[test]
+    fn provenance_barrier_blocks_synthetic_and_armed_events_in_profiler_service() {
+        let dir = TempDir::new().unwrap();
+        let svc = HabitProfilerService::initialize(dir.path());
+        let human = crate::provenance::EventProvenance::HumanPhysical { device_handle: 55 };
+
+        svc.notify_runner_armed(1000);
+        svc.admit_and_record_key_event_at(
+            crate::provenance::EventProvenance::SyntheticSoftware,
+            "d",
+            true,
+            100,
+            1010,
+        );
+        svc.admit_and_record_key_event_at(
+            crate::provenance::EventProvenance::SyntheticSoftware,
+            "d",
+            false,
+            170,
+            1080,
+        );
+        svc.admit_and_record_key_event_at(human, "w", true, 200, 1100);
+        svc.admit_and_record_key_event_at(human, "w", false, 260, 1160);
+        assert_eq!(svc.status().keyboard_samples, 0);
+
+        svc.notify_runner_disarmed(1200);
+        // Inside 500ms cooldown -> still blocked
+        svc.admit_and_record_key_event_at(human, "w", true, 300, 1600);
+        svc.admit_and_record_key_event_at(human, "w", false, 360, 1660);
+        assert_eq!(svc.status().keyboard_samples, 0);
+
+        // Past 500ms cooldown -> human keystroke admitted
+        svc.admit_and_record_key_event_at(human, "w", true, 400, 1800);
+        svc.admit_and_record_key_event_at(human, "w", false, 470, 1870);
+        let resp = svc.collector_status_response();
+        assert_eq!(resp.state, "collecting");
+        assert_eq!(resp.keyboard_samples, 1);
+        assert!(resp.provenance_stats.rejected_synthetic_software >= 2);
+    }
+
+    #[test]
+    fn collector_pause_resume_and_reset_maintain_state_invariants() {
+        let dir = TempDir::new().unwrap();
+        let svc = HabitProfilerService::initialize(dir.path());
+
+        let paused = svc.set_enabled(false);
+        assert!(!paused.enabled);
+        assert_eq!(paused.state, ProfilerCollectionState::Off);
+        assert_eq!(svc.collector_status_response().state, "off");
+
+        // Ingesting while paused must not accumulate samples
+        svc.ingest_key_sample(KeystrokeSample {
+            key: "a".into(),
+            prev_key: None,
+            dwell_ms: 65.0,
+            flight_ms: 210.0,
+        });
+        assert_eq!(svc.status().keyboard_samples, 0);
+
+        // Resume and record 1 sample, then reset
+        let resumed = svc.set_enabled(true);
+        assert!(resumed.enabled);
+        assert_eq!(resumed.state, ProfilerCollectionState::Collecting);
+        svc.ingest_key_sample(KeystrokeSample {
+            key: "a".into(),
+            prev_key: None,
+            dwell_ms: 65.0,
+            flight_ms: 210.0,
+        });
+        assert_eq!(svc.status().keyboard_samples, 1);
+
+        let reset = svc.reset_collection();
+        assert_eq!(reset.keyboard_samples, 0);
+        assert_eq!(reset.state, ProfilerCollectionState::Collecting);
+    }
+
+    #[test]
+    fn mouse_provenance_barrier_blocks_while_armed_and_admits_after_cooldown() {
+        let dir = TempDir::new().unwrap();
+        let svc = HabitProfilerService::initialize(dir.path());
+        let human = crate::provenance::EventProvenance::HumanPhysical { device_handle: 77 };
+
+        svc.notify_runner_armed(2000);
+        svc.admit_and_record_mouse_event_at(human, 10, 10, 0, 100, 2010);
+        svc.admit_and_record_mouse_event_at(human, 200, 120, 1, 250, 2050);
+        svc.admit_and_record_mouse_event_at(human, 200, 120, 2, 320, 2080);
+        assert_eq!(svc.status().mouse_samples, 0);
+
+        svc.notify_runner_disarmed(2100);
+        // Past 500ms cooldown -> move + click down + click up admitted
+        svc.admit_and_record_mouse_event_at(human, 10, 10, 0, 500, 2700);
+        svc.admit_and_record_mouse_event_at(human, 220, 150, 1, 680, 2880);
+        svc.admit_and_record_mouse_event_at(human, 220, 150, 2, 750, 2950);
+        assert_eq!(svc.status().mouse_samples, 1);
+    }
 }

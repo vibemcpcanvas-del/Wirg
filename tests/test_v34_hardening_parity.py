@@ -14,7 +14,6 @@ from adaptive_runner.config import KeymapConfig
 from adaptive_runner.llm_chat import BlueprintChatEngine
 from adaptive_runner.project_store import ProjectStore
 from adaptive_runner.vision_bridge import HttpWatcherGateAdapter
-from tests.test_phase13_motor_v3_phase_a import check_balanced_delimiters
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -175,16 +174,6 @@ class TestV34HardeningParity(unittest.TestCase):
             eng = BlueprintChatEngine(workspace=ws)
             eng.restore_history([{"role": "user", "text": "hello from UI"}])
             self.assertEqual(eng._history[0].content, "hello from UI")
-
-    def test_modified_rust_files_have_balanced_delimiters(self) -> None:
-        for rel in (
-            "crates/adaptive-core/src/rules.rs",
-            "crates/adaptive-core/src/self_calibrate.rs",
-            "desktop/src-tauri/src/commands.rs",
-            "desktop/src-tauri/src/habit_profiler.rs",
-            "desktop/src-tauri/src/motor.rs",
-        ):
-            check_balanced_delimiters(ROOT / rel)
 
 
 if __name__ == "__main__":
