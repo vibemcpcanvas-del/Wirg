@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   collectorPause,
   collectorStart,
   checkCalibrationDrift,
   collectorStatus,
   type DriftReport,
+  hubHealth,
+  type HubHealthResponse,
   rollbackCalibrationArtifact,
   runNativeCalibration,
   type NativeCalibrationReport,
@@ -14,6 +16,8 @@ import {
 
 interface HubControlStripProps {
   runnerArmed: boolean;
+  externalCollector?: CollectorStatusResponse | null;
+  onCollectorUpdated?: (next: CollectorStatusResponse) => void;
 }
 
 /**
@@ -21,26 +25,45 @@ interface HubControlStripProps {
  * Replaces the legacy coupled Run/Stop assumption so background human habit collection
  * runs independently of Runner automation execution with visible provenance isolation.
  */
-export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
+export function HubControlStrip({
+  runnerArmed,
+  externalCollector,
+  onCollectorUpdated,
+}: HubControlStripProps) {
   const [collector, setCollector] = useState<CollectorStatusResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [calBusy, setCalBusy] = useState(false);
   const [calNote, setCalNote] = useState<{ text: string; isError: boolean } | null>(null);
   const [drift, setDrift] = useState<DriftReport | null>(null);
+  const [health, setHealth] = useState<HubHealthResponse | null>(null);
+  const lastSeqRef = useRef<number>(0);
+  const onCollectorUpdatedRef = useRef(onCollectorUpdated);
+  onCollectorUpdatedRef.current = onCollectorUpdated;
+
+  const applyFenced = (res: CollectorStatusResponse) => {
+    const seq = res.state_seq;
+    if (seq > 0 && seq <= lastSeqRef.current) return;
+    if (seq > 0) lastSeqRef.current = seq;
+    setCollector(res);
+    onCollectorUpdatedRef.current?.(res);
+  };
+
+  useEffect(() => {
+    if (externalCollector) {
+      applyFenced(externalCollector);
+    }
+  }, [externalCollector]);
 
   useEffect(() => {
     let disposed = false;
     let unsub: (() => void) | undefined;
-    let lastSeq = 0;
     const apply = (res: CollectorStatusResponse) => {
       if (disposed) return;
-      const seq = res.state_seq ?? 0;
-      if (seq > 0 && seq < lastSeq) return;
-      if (seq > 0) lastSeq = seq;
-      setCollector(res);
+      applyFenced(res);
     };
     const refreshDrift = () => {
       checkCalibrationDrift().then((d) => { if (!disposed) setDrift(d); }).catch(() => {});
+      hubHealth().then((h) => { if (!disposed) setHealth(h); }).catch(() => {});
     };
     collectorStatus().then(apply).catch(() => {});
     refreshDrift();
@@ -94,7 +117,7 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
     setBusy(true);
     try {
       const next = collector?.enabled ? await collectorPause() : await collectorStart();
-      setCollector(next);
+      applyFenced(next);
     } catch (err) {
       setCalNote({ text: `Collector toggle failed: ${String(err)}`, isError: true });
     } finally {
@@ -156,6 +179,16 @@ export function HubControlStrip({ runnerArmed }: HubControlStripProps) {
           Barrier: <strong className="text-zinc-200">{gateLabel}</strong> · Human:{" "}
           <strong className="text-emerald-300">{collector?.keyboard_samples ?? 0}</strong> ·
           Blocked Synthetic: <strong className="text-zinc-300">{rejectedTotal}</strong>
+          {health && (
+            <>
+              {" "}· Motor:{" "}
+              <strong className={health.motor_stats.circuit_open ? "text-rose-300" : "text-zinc-200"}>
+                {health.motor_stats.circuit_open
+                  ? "CB OPEN"
+                  : `N:${health.motor_stats.neural_calls}/F:${health.motor_stats.fallback_calls} (${health.motor_stats.last_latency_us}µs)`}
+              </strong>
+            </>
+          )}
         </span>
       </div>
       <div className="flex items-center gap-2">

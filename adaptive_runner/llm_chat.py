@@ -138,7 +138,14 @@ class BlueprintChatEngine:
 
     def restore_history(self, messages: list[dict]) -> None:
         self._history = [
-            ChatMessage(role=message["role"], content=str(message.get("content", "")))
+            ChatMessage(
+                role=message["role"],
+                content=str(
+                    message.get("text")
+                    if message.get("text") is not None
+                    else message.get("content", "")
+                ),
+            )
             for message in messages
             if isinstance(message, dict) and message.get("role") in ("user", "assistant")
         ]

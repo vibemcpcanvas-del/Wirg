@@ -71,15 +71,21 @@ impl HabitCalibration {
             let flight = s.flight_ms.clamp(40.0, 4000.0);
             dwells.push(dwell);
             flights.push(flight);
+            let norm_key = normalize_key_name(&s.key)
+                .unwrap_or_else(|_| s.key.clone())
+                .to_ascii_lowercase();
             key_groups
-                .entry(s.key.to_ascii_lowercase())
+                .entry(norm_key.clone())
                 .or_default()
                 .push(dwell);
             if let Some(prev) = &s.prev_key {
+                let norm_prev = normalize_key_name(prev)
+                    .unwrap_or_else(|_| prev.clone())
+                    .to_ascii_lowercase();
                 let pair = format!(
                     "{}>{}",
-                    prev.to_ascii_lowercase(),
-                    s.key.to_ascii_lowercase()
+                    norm_prev,
+                    norm_key
                 );
                 digraph_groups.entry(pair).or_default().push(flight);
             }
@@ -315,7 +321,7 @@ impl HumanMotorEngine {
         manifest: NeuralPolicyManifest,
     ) -> Result<(), String> {
         // Phase 25 (RT-23): Fail-Closed — never skip SHA-256 verification when digest is empty.
-        let expected = manifest.artifact_sha256.trim();
+        let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
         if expected.is_empty() {
             return Err("neural artifact manifest missing required artifact_sha256".into());
         }

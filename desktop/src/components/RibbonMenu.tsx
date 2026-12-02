@@ -9,6 +9,7 @@ interface RibbonMenuProps {
   onSelectTab: (tab: RibbonTab) => void;
   profilerStatus: HabitProfilerStatus | null;
   cadenceSeries: CadenceSeriesSnapshot | null;
+  rotatedArchiveCount?: number;
   onToggleProfiler: (enabled: boolean) => void;
   onToggleLogging: (enabled: boolean) => void;
   onResetProfiler: () => void;
@@ -22,6 +23,7 @@ export function RibbonMenu({
   onSelectTab,
   profilerStatus,
   cadenceSeries,
+  rotatedArchiveCount,
   onToggleProfiler,
   onToggleLogging,
   onResetProfiler,
@@ -219,7 +221,7 @@ export function RibbonMenu({
             <span>
               아카이브(.gz):{" "}
               <strong className="text-zinc-200">
-                {cadenceSeries?.log_stats.rotated_archive_count ?? 0}
+                {rotatedArchiveCount ?? cadenceSeries?.log_stats.rotated_archive_count ?? 0}
               </strong>
             </span>
             <span className="truncate max-w-[300px]" title={profilerStatus?.profile_path ?? ""}>

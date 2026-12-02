@@ -12,6 +12,7 @@ import {
   AdapterStatusItem,
   AssistantStatus,
   CadenceSeriesSnapshot,
+  CollectorStatusResponse,
   HabitProfilerStatus,
   ExecutedKeyEvent,
   HidSerialPortItem,
@@ -21,6 +22,9 @@ import {
   RuntimeSnapshot,
   WindowTarget,
   applyAssistantProposal,
+  collectorPause,
+  collectorStart,
+  collectorStatus,
   configureTarget,
   connectHidAdapter,
   createProject,
@@ -28,6 +32,7 @@ import {
   disconnectHidAdapter,
   enumerateWindows,
   exportProjectJson,
+  getActiveProject,
   getAdapterStatus,
   getHidSerialPorts,
   getAssistantStatus,
@@ -52,10 +57,10 @@ import {
   setAssistantApiKey,
   setAssistantModel,
   setAutoPauseOnHumanInput,
-  setProfilerEnabled,
   setTelemetryLoggingEnabled,
   startRunner,
   subscribeRunnerEvents,
+  toCanonicalKeyName,
 } from "./ipc/client";
 import { AdapterStrip } from "./components/AdapterStrip";
 import { HubControlStrip } from "./components/HubControlStrip";
@@ -75,28 +80,118 @@ const DEFAULT_WELCOME_MESSAGE: ChatItem = {
   role: "assistant",
   text: "자연어로 입력 규칙을 말씀해 주세요. (예: \"D키 19초마다 그리고 방향키 위 2초마다 눌러줘\") 적용 전 미리보기로 확인합니다.",
   proposal: {
-    rules: [{ keys: ["d"], minimum_interval_seconds: 0.5, refresh_interval_seconds: 19 }],
-    modelUsed: "preset",
-    usedRemote: false,
+    explanation: "자연어로 입력 규칙을 말씀해 주세요.",
+    proposed_rules: [{ keys: ["d"], minimum_interval_seconds: 0.5, refresh_interval_seconds: 19 }],
+    model_used: "preset",
+    used_remote_llm: false,
   },
 };
 
-function hydrateChatHistory(raw: Record<string, unknown>[]): ChatItem[] {
+function normalizeStoredProposal(
+  rawProp: unknown,
+  fallbackExplanation: string
+): ChatProposal | undefined {
+  if (!rawProp || typeof rawProp !== "object") return undefined;
+  const p = rawProp as Record<string, unknown>;
+  const proposed_rules = Array.isArray(p.proposed_rules)
+    ? p.proposed_rules
+    : Array.isArray(p.rules)
+    ? p.rules
+    : [];
+  const proposed_state_vars = Array.isArray(p.proposed_state_vars)
+    ? p.proposed_state_vars
+    : Array.isArray(p.stateVars)
+    ? p.stateVars
+    : undefined;
+  const proposed_timer_pools = Array.isArray(p.proposed_timer_pools)
+    ? p.proposed_timer_pools
+    : Array.isArray(p.timerPools)
+    ? p.timerPools
+    : undefined;
+  const proposed_reaction_windows = Array.isArray(p.proposed_reaction_windows)
+    ? p.proposed_reaction_windows
+    : Array.isArray(p.reactionWindows)
+    ? p.reactionWindows
+    : undefined;
+  const proposed_behavior_rules = Array.isArray(p.proposed_behavior_rules)
+    ? p.proposed_behavior_rules
+    : Array.isArray(p.behaviorRules)
+    ? p.behaviorRules
+    : undefined;
+  const remove_rule_keys = Array.isArray(p.remove_rule_keys)
+    ? p.remove_rule_keys
+    : Array.isArray(p.removeRuleKeys)
+    ? p.removeRuleKeys
+    : undefined;
+  const remove_state_vars = Array.isArray(p.remove_state_vars)
+    ? p.remove_state_vars
+    : Array.isArray(p.removeStateVars)
+    ? p.removeStateVars
+    : undefined;
+  const remove_timer_pools = Array.isArray(p.remove_timer_pools)
+    ? p.remove_timer_pools
+    : Array.isArray(p.removeTimerPools)
+    ? p.removeTimerPools
+    : undefined;
+  const remove_reaction_windows = Array.isArray(p.remove_reaction_windows)
+    ? p.remove_reaction_windows
+    : Array.isArray(p.removeReactionWindows)
+    ? p.removeReactionWindows
+    : undefined;
+  const remove_behavior_rules = Array.isArray(p.remove_behavior_rules)
+    ? p.remove_behavior_rules
+    : Array.isArray(p.removeBehaviorRules)
+    ? p.removeBehaviorRules
+    : undefined;
+
+  const hasChanges =
+    proposed_rules.length > 0 ||
+    (proposed_state_vars?.length ?? 0) > 0 ||
+    (proposed_timer_pools?.length ?? 0) > 0 ||
+    (proposed_reaction_windows?.length ?? 0) > 0 ||
+    (proposed_behavior_rules?.length ?? 0) > 0 ||
+    (remove_rule_keys?.length ?? 0) > 0 ||
+    (remove_state_vars?.length ?? 0) > 0 ||
+    (remove_timer_pools?.length ?? 0) > 0 ||
+    (remove_reaction_windows?.length ?? 0) > 0 ||
+    (remove_behavior_rules?.length ?? 0) > 0;
+  if (!hasChanges) return undefined;
+
+  const resolved =
+    p.resolved === "applied" || p.resolved === "cancelled" ? p.resolved : undefined;
+  return {
+    explanation: String(p.explanation ?? fallbackExplanation),
+    proposed_rules: proposed_rules as ChatProposal["proposed_rules"],
+    proposed_state_vars: proposed_state_vars as ChatProposal["proposed_state_vars"],
+    proposed_timer_pools: proposed_timer_pools as ChatProposal["proposed_timer_pools"],
+    proposed_reaction_windows: proposed_reaction_windows as ChatProposal["proposed_reaction_windows"],
+    proposed_behavior_rules: proposed_behavior_rules as ChatProposal["proposed_behavior_rules"],
+    remove_rule_keys: remove_rule_keys as string[] | undefined,
+    remove_state_vars: remove_state_vars as string[] | undefined,
+    remove_timer_pools: remove_timer_pools as string[] | undefined,
+    remove_reaction_windows: remove_reaction_windows as string[] | undefined,
+    remove_behavior_rules: remove_behavior_rules as string[] | undefined,
+    used_remote_llm: Boolean(p.used_remote_llm ?? p.usedRemote ?? false),
+    model_used: String(p.model_used ?? p.modelUsed ?? "offline-parser"),
+    resolved,
+  };
+}
+
+function hydrateChatHistory(raw: unknown[]): ChatItem[] {
   if (!Array.isArray(raw) || raw.length === 0) {
     return [DEFAULT_WELCOME_MESSAGE];
   }
   const items: ChatItem[] = [];
   for (let i = 0; i < raw.length; i++) {
-    const entry = raw[i];
+    const entry = raw[i] as Record<string, unknown> | null;
     if (!entry || typeof entry !== "object") continue;
     const role = entry.role === "user" ? "user" : "assistant";
     const text = String(entry.text ?? entry.content ?? "");
-    const prop = entry.proposal as ChatProposal | undefined;
     items.push({
       id: String(entry.id ?? `h-${i}`),
       role,
       text,
-      proposal: prop && Array.isArray(prop.rules) ? prop : undefined,
+      proposal: normalizeStoredProposal(entry.proposal, text),
     });
   }
   return items.length > 0 ? items : [DEFAULT_WELCOME_MESSAGE];
@@ -144,6 +239,7 @@ export default function App() {
   const [showAiSettings, setShowAiSettings] = useState<boolean>(false);
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>(null);
   const [profilerStatus, setProfilerStatus] = useState<HabitProfilerStatus | null>(null);
+  const [collectorSnapshot, setCollectorSnapshot] = useState<CollectorStatusResponse | null>(null);
   const [nativeWin32Host, setNativeWin32Host] = useState<boolean>(false);
   const lastSnapshotSeqRef = React.useRef<number>(0);
   const applySnapshotFenced = (next: RuntimeSnapshot) => {
@@ -153,6 +249,33 @@ export default function App() {
     setSnapshot(next);
   };
   const [cadenceSeries, setCadenceSeries] = useState<CadenceSeriesSnapshot | null>(null);
+
+  const syncFromCollectorResponse = (cs: CollectorStatusResponse) => {
+    setCollectorSnapshot(cs);
+    setProfilerStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            enabled: cs.enabled,
+            state: cs.state,
+            keyboard_samples: cs.keyboard_samples,
+            mouse_samples: cs.mouse_samples,
+            convergence_progress: cs.convergence_progress,
+          }
+        : prev
+    );
+    setCadenceSeries((prev) =>
+      prev
+        ? {
+            ...prev,
+            log_stats: {
+              ...prev.log_stats,
+              rotated_archive_count: cs.rotated_archive_count,
+            },
+          }
+        : prev
+    );
+  };
   const [apiKeyDraft, setApiKeyDraft] = useState<string>("");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -188,7 +311,7 @@ export default function App() {
             list[0].title,
             false
           );
-          setSnapshot(snap);
+          applySnapshotFenced(snap);
         }
       }
     } catch (err) {
@@ -215,9 +338,10 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [loaded, winList, aStatus, snap, adapterList, serialPorts, profStatus, seriesSnap, caps] =
+        const [loaded, activeProj, winList, aStatus, snap, adapterList, serialPorts, profStatus, seriesSnap, caps] =
           await Promise.all([
             listProjects(),
+            getActiveProject(),
             enumerateWindows(),
             getAssistantStatus(),
             getRuntimeSnapshot(),
@@ -232,10 +356,14 @@ export default function App() {
         if (winList.length > 0) setWindows(winList);
         setProjects(loaded);
         setAssistantStatus(aStatus);
-        if (loaded.length > 0) {
-          await syncProjectUi(loaded[0], effectiveWindows);
+        const initialProject =
+          loaded.find((p) => p.meta.project_id === activeProj.meta.project_id) ??
+          activeProj ??
+          loaded[0];
+        if (initialProject) {
+          await syncProjectUi(initialProject, effectiveWindows);
         }
-        setSnapshot(snap);
+        applySnapshotFenced(snap);
         setRecentEvents(snap.recent_events ?? []);
         setAdapters(adapterList);
         setHidPorts(serialPorts);
@@ -356,7 +484,8 @@ export default function App() {
       const dwell = Math.max(15, Math.min(1200, now - downAt));
       const flight =
         lastKeyUpTime !== null ? Math.max(40, Math.min(4000, downAt - lastKeyUpTime)) : 260;
-      const keyLabel = e.key === " " ? "SPACE" : e.key.length === 1 ? e.key.toLowerCase() : e.code;
+      const keyLabel = toCanonicalKeyName(e);
+      if (!keyLabel) return;
       const prevKey = lastKeyName;
       lastKeyUpTime = now;
       lastKeyName = keyLabel;
@@ -448,7 +577,9 @@ export default function App() {
 
   async function handleToggleProfiler(enabled: boolean) {
     try {
-      setProfilerStatus(await setProfilerEnabled(enabled));
+      const nextCollector = enabled ? await collectorStart() : await collectorPause();
+      syncFromCollectorResponse(nextCollector);
+      setProfilerStatus(await getProfilerStatus());
     } catch (err) {
       setErrorText(String(err));
     }
@@ -468,6 +599,7 @@ export default function App() {
   async function handleResetProfiler() {
     try {
       setProfilerStatus(await resetHabitProfiler());
+      syncFromCollectorResponse(await collectorStatus());
       flashSaved("✓ 습관 수집 재시작됨");
     } catch (err) {
       setErrorText(String(err));
@@ -517,10 +649,7 @@ export default function App() {
   async function persistMessages(projectId: string, nextMessages: ChatItem[]) {
     setMessages(nextMessages);
     try {
-      const updated = await saveProjectChat(
-        projectId,
-        nextMessages as unknown as Record<string, unknown>[]
-      );
+      const updated = await saveProjectChat(projectId, nextMessages);
       setProjects((prev) =>
         prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
       );
@@ -566,8 +695,10 @@ export default function App() {
       const updated = await saveProject({
         projectId: activeProject.meta.project_id,
         title: activeProject.meta.title,
+        keymapData: activeProject.keymap_data,
         rules: activeProject.keymap_data.input_rules ?? [],
-        chatHistory: messages as unknown as Record<string, unknown>[],
+        graphData: activeProject.graph_data,
+        chatHistory: messages,
         settings: {
           target_mode: isWindowsTarget ? "windows" : "virtual",
           target_window: selectedTitle,
@@ -577,6 +708,7 @@ export default function App() {
       setProjects((prev) =>
         prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
       );
+      setQueue(await previewInputQueue(updated.meta.project_id));
       flashSaved("✓ 저장됨");
       setErrorText(null);
     } catch (err) {
@@ -629,6 +761,10 @@ export default function App() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    if (running) {
+      setErrorText("실행 중에는 프로젝트를 불러올 수 없습니다. 먼저 Pause해 주세요.");
+      return;
+    }
     try {
       const rawJson = await file.text();
       const imported = await importProjectJson(rawJson);
@@ -671,7 +807,10 @@ export default function App() {
     try {
       const remaining = await deleteProject(projectId);
       setProjects(remaining);
-      const nextActive = remaining.find((p) => p.meta.project_id === activeId) ?? remaining[0];
+      const backendActive = await getActiveProject();
+      const nextActive =
+        remaining.find((p) => p.meta.project_id === backendActive.meta.project_id) ??
+        remaining[0];
       if (nextActive) {
         await syncProjectUi(nextActive, windows);
       }
@@ -690,7 +829,7 @@ export default function App() {
     setTargetConfirmed(false);
     try {
       const snap = await configureTarget(isWin ? "windows" : "virtual", title, nextConfirmed && !isWin);
-      setSnapshot(snap);
+      applySnapshotFenced(snap);
       setAdapters(await getAdapterStatus());
       setErrorText(null);
     } catch (err) {
@@ -706,7 +845,7 @@ export default function App() {
         selectedTitle,
         checked
       );
-      setSnapshot(snap);
+      applySnapshotFenced(snap);
       setAdapters(await getAdapterStatus());
       setErrorText(null);
     } catch (err) {
@@ -722,7 +861,7 @@ export default function App() {
         isWindowsTarget ? targetConfirmed : true
       );
       const snap = await startRunner();
-      setSnapshot(snap);
+      applySnapshotFenced(snap);
       setAdapters(await getAdapterStatus());
       setErrorText(null);
     } catch (err) {
@@ -733,7 +872,7 @@ export default function App() {
   async function handlePauseRunner() {
     try {
       const snap = await pauseRunner();
-      setSnapshot(snap);
+      applySnapshotFenced(snap);
       setActiveKey(null);
       setAdapters(await getAdapterStatus());
       setErrorText(null);
@@ -889,6 +1028,7 @@ export default function App() {
         setProjects((prev) =>
           prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
         );
+        setQueue(await previewInputQueue(updated.meta.project_id));
       }
       setShowAddRule(false);
       flashSaved("✓ 저장됨");
@@ -904,19 +1044,19 @@ export default function App() {
     if (!targetMsg?.proposal || targetMsg.proposal.resolved) return;
     try {
       const updated = await applyAssistantProposal(activeProject.meta.project_id, {
-        explanation: targetMsg.text,
-        proposed_rules: targetMsg.proposal.rules ?? [],
-        proposed_state_vars: targetMsg.proposal.stateVars ?? [],
-        proposed_timer_pools: targetMsg.proposal.timerPools ?? [],
-        proposed_reaction_windows: targetMsg.proposal.reactionWindows ?? [],
-        proposed_behavior_rules: targetMsg.proposal.behaviorRules ?? [],
-        remove_rule_keys: targetMsg.proposal.removeRuleKeys ?? [],
-        remove_state_vars: targetMsg.proposal.removeStateVars ?? [],
-        remove_timer_pools: targetMsg.proposal.removeTimerPools ?? [],
-        remove_reaction_windows: targetMsg.proposal.removeReactionWindows ?? [],
-        remove_behavior_rules: targetMsg.proposal.removeBehaviorRules ?? [],
-        used_remote_llm: targetMsg.proposal.usedRemote,
-        model_used: targetMsg.proposal.modelUsed,
+        explanation: targetMsg.proposal.explanation || targetMsg.text,
+        proposed_rules: targetMsg.proposal.proposed_rules ?? [],
+        proposed_state_vars: targetMsg.proposal.proposed_state_vars ?? [],
+        proposed_timer_pools: targetMsg.proposal.proposed_timer_pools ?? [],
+        proposed_reaction_windows: targetMsg.proposal.proposed_reaction_windows ?? [],
+        proposed_behavior_rules: targetMsg.proposal.proposed_behavior_rules ?? [],
+        remove_rule_keys: targetMsg.proposal.remove_rule_keys ?? [],
+        remove_state_vars: targetMsg.proposal.remove_state_vars ?? [],
+        remove_timer_pools: targetMsg.proposal.remove_timer_pools ?? [],
+        remove_reaction_windows: targetMsg.proposal.remove_reaction_windows ?? [],
+        remove_behavior_rules: targetMsg.proposal.remove_behavior_rules ?? [],
+        used_remote_llm: targetMsg.proposal.used_remote_llm,
+        model_used: targetMsg.proposal.model_used,
       });
       setProjects((prev) =>
         prev.map((p) => (p.meta.project_id === updated.meta.project_id ? updated : p))
@@ -980,18 +1120,8 @@ export default function App() {
             (res.remove_reaction_windows?.length ?? 0) > 0 ||
             (res.remove_behavior_rules?.length ?? 0) > 0
               ? {
-                  rules: res.proposed_rules ?? [],
-                  stateVars: res.proposed_state_vars,
-                  timerPools: res.proposed_timer_pools,
-                  reactionWindows: res.proposed_reaction_windows,
-                  behaviorRules: res.proposed_behavior_rules,
-                  removeRuleKeys: res.remove_rule_keys,
-                  removeStateVars: res.remove_state_vars,
-                  removeTimerPools: res.remove_timer_pools,
-                  removeReactionWindows: res.remove_reaction_windows,
-                  removeBehaviorRules: res.remove_behavior_rules,
-                  modelUsed: res.model_used,
-                  usedRemote: res.used_remote_llm,
+                  ...res,
+                  proposed_rules: res.proposed_rules ?? [],
                 }
               : undefined,
         },
@@ -1212,7 +1342,11 @@ export default function App() {
       </header>
 
       <div className="px-5 pt-2 shrink-0">
-        <HubControlStrip runnerArmed={running} />
+        <HubControlStrip
+          runnerArmed={running}
+          externalCollector={collectorSnapshot}
+          onCollectorUpdated={syncFromCollectorResponse}
+        />
       </div>
 
       <RibbonMenu
@@ -1225,13 +1359,14 @@ export default function App() {
         }}
         profilerStatus={profilerStatus}
         cadenceSeries={cadenceSeries}
+        rotatedArchiveCount={collectorSnapshot?.rotated_archive_count}
         onToggleProfiler={(enabled) => void handleToggleProfiler(enabled)}
         onToggleLogging={(enabled) => void handleToggleLogging(enabled)}
         onResetProfiler={() => void handleResetProfiler()}
         onMinimizeToTray={() => void minimizeToTray()}
         autoPauseOnHumanInput={Boolean(snapshot?.auto_pause_on_human_input)}
         onToggleAutoPause={(enabled) => {
-          void setAutoPauseOnHumanInput(enabled).then(setSnapshot).catch((err) => setErrorText(String(err)));
+          void setAutoPauseOnHumanInput(enabled).then(applySnapshotFenced).catch((err) => setErrorText(String(err)));
         }}
       />
 

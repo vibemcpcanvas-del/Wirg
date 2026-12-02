@@ -39,6 +39,16 @@ pub enum ProfilerCollectionState {
     AutoPausedConverged,
 }
 
+impl ProfilerCollectionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Collecting => "collecting",
+            Self::AutoPausedConverged => "auto_paused_converged",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MouseTrajectorySample {
     pub distance_px: f64,
@@ -894,7 +904,7 @@ impl HabitProfilerService {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         crate::hub_contract::CollectorStatusResponse {
             enabled: st.enabled,
-            state: format!("{:?}", st.state).to_ascii_lowercase(),
+            state: st.state.as_str().to_string(),
             gate_state: guard
                 .provenance_barrier
                 .effective_state(crate::runner::monotonic_ms()),
