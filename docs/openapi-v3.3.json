@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Adaptive Runner v3.3 Hub Control Plane API",
-    "version": "3.3.0",
+    "title": "Adaptive Runner v3.4 Hub Control Plane API",
+    "version": "3.4.0",
     "description": "Single-source Resource-Oriented Control Plane contract separating Hub, Collector (background human learning), Runner (automation execution), Motor (Phase A/B policy), and Calibration (offline ISOC/FiLM/LoRA governance)."
   },
   "servers": [
@@ -115,7 +115,14 @@
         "summary": "Arm automation runner (automatically blocks Collector via ProvenanceBarrier)",
         "responses": {
           "200": {
-            "description": "Runner armed"
+            "description": "Runner armed and updated RuntimeSnapshot returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeSnapshot"
+                }
+              }
+            }
           },
           "400": {
             "description": "Precondition failed (e.g., target window not confirmed)",
@@ -139,7 +146,14 @@
         "summary": "Disarm automation runner and transition ProvenanceBarrier to Draining/Cooldown",
         "responses": {
           "200": {
-            "description": "Runner disarmed"
+            "description": "Runner disarmed and updated RuntimeSnapshot returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeSnapshot"
+                }
+              }
+            }
           }
         }
       }
@@ -172,9 +186,26 @@
           "Calibration"
         ],
         "summary": "Atomically promote verified .arprof2 / .armtpp artifact with Protected DACL and .prev rollback",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteCalibrationRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "Artifact promoted atomically"
+            "description": "Artifact promoted atomically and active policy stats returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyObservabilityStats"
+                }
+              }
+            }
           },
           "400": {
             "description": "SHA-256 verification or gate check failed",
@@ -198,7 +229,14 @@
         "summary": "Run zero-Python native Rust self-calibration and atomically hot-promote verified .armtpp artifact",
         "responses": {
           "200": {
-            "description": "Native calibration completed and hot-loaded into live motor engine"
+            "description": "Native calibration completed and hot-loaded into live motor engine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeCalibrationReport"
+                }
+              }
+            }
           },
           "400": {
             "description": "Calibration or integrity verification failed",
@@ -222,7 +260,14 @@
         "summary": "Atomically restore previous .prev calibration artifact with Fail-Closed SHA-256 verification",
         "responses": {
           "200": {
-            "description": "Previous calibration artifact restored and hot-loaded"
+            "description": "Previous calibration artifact restored and hot-loaded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyObservabilityStats"
+                }
+              }
+            }
           },
           "400": {
             "description": "No valid .prev backup or SHA-256 mismatch",
@@ -246,7 +291,14 @@
         "summary": "Compute natural-log PSI cadence drift between baseline and recent verified human telemetry",
         "responses": {
           "200": {
-            "description": "Natural-log PSI drift report"
+            "description": "Natural-log PSI drift report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriftReport"
+                }
+              }
+            }
           }
         }
       }
@@ -329,14 +381,21 @@
           "keyboard_samples",
           "mouse_samples",
           "convergence_progress",
-          "provenance_stats"
+          "provenance_stats",
+          "rotated_archive_count",
+          "state_seq"
         ],
         "properties": {
           "enabled": {
             "type": "boolean"
           },
           "state": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "off",
+              "collecting",
+              "auto_paused_converged"
+            ]
           },
           "gate_state": {
             "type": "string",
@@ -420,7 +479,8 @@
           "runner_armed",
           "collector_enabled",
           "motor_stats",
-          "modules"
+          "modules",
+          "state_seq"
         ],
         "properties": {
           "version": {
@@ -446,6 +506,76 @@
           }
         }
       },
+      "ExecutedKeyEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "dwell_ms",
+          "interval_ms",
+          "target",
+          "is_virtual",
+          "timestamp_ms",
+          "status"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "key": { "type": "string" },
+          "dwell_ms": { "type": "integer" },
+          "interval_ms": { "type": "integer" },
+          "target": { "type": "string" },
+          "is_virtual": { "type": "boolean" },
+          "timestamp_ms": { "type": "integer" },
+          "status": { "type": "string" }
+        }
+      },
+      "RuntimeSnapshot": {
+        "type": "object",
+        "required": [
+          "authority_state",
+          "active",
+          "waiting_for_focus",
+          "status_detail",
+          "breaker_tripped",
+          "breaker_reason",
+          "dispatched_count",
+          "target_mode",
+          "target_window",
+          "target_confirmed",
+          "recent_events",
+          "auto_pause_on_human_input",
+          "state_seq"
+        ],
+        "properties": {
+          "authority_state": {
+            "type": "string",
+            "enum": ["disarmed", "armed", "human_takeover", "handoff_cooldown", "shutdown"]
+          },
+          "active": { "type": "boolean" },
+          "waiting_for_focus": { "type": "boolean" },
+          "status_detail": { "type": "string" },
+          "breaker_tripped": { "type": "boolean" },
+          "breaker_reason": { "type": "string" },
+          "dispatched_count": { "type": "integer" },
+          "target_mode": { "type": "string", "enum": ["virtual", "windows"] },
+          "target_window": { "type": "string" },
+          "target_confirmed": { "type": "boolean" },
+          "recent_events": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ExecutedKeyEvent" }
+          },
+          "auto_pause_on_human_input": { "type": "boolean" },
+          "state_seq": { "type": "integer" }
+        }
+      },
+      "PromoteCalibrationRequest": {
+        "type": "object",
+        "required": ["artifactPath", "manifestJson"],
+        "properties": {
+          "artifactPath": { "type": "string" },
+          "manifestJson": { "type": "string" }
+        }
+      },
       "NativeCalibrationReport": {
         "type": "object",
         "required": [
@@ -458,60 +588,27 @@
           "policy_stats"
         ],
         "properties": {
-          "artifact_sha256": {
-            "type": "string"
-          },
-          "artifact_bytes": {
-            "type": "integer"
-          },
-          "human_samples_used": {
-            "type": "integer"
-          },
-          "rejected_synthetic": {
-            "type": "integer"
-          },
-          "lora_merged": {
-            "type": "boolean"
-          },
-          "w2_fit_ms": {
-            "type": "number"
-          },
-          "policy_stats": {
-            "$ref": "#/components/schemas/PolicyObservabilityStats"
-          }
+          "artifact_sha256": { "type": "string" },
+          "artifact_bytes": { "type": "integer" },
+          "human_samples_used": { "type": "integer" },
+          "rejected_synthetic": { "type": "integer" },
+          "lora_merged": { "type": "boolean" },
+          "w2_fit_ms": { "type": "number" },
+          "policy_stats": { "$ref": "#/components/schemas/PolicyObservabilityStats" }
         }
       },
       "DriftReport": {
         "type": "object",
-        "required": [
-          "psi_ln",
-          "status",
-          "baseline_n",
-          "candidate_n",
-          "recommendation"
-        ],
+        "required": ["psi_ln", "status", "baseline_n", "candidate_n", "recommendation"],
         "properties": {
-          "psi_ln": {
-            "type": "number"
-          },
+          "psi_ln": { "type": "number" },
           "status": {
             "type": "string",
-            "enum": [
-              "insufficient_data",
-              "stable",
-              "warn",
-              "halt_drift"
-            ]
+            "enum": ["insufficient_data", "stable", "warn", "halt_drift"]
           },
-          "baseline_n": {
-            "type": "integer"
-          },
-          "candidate_n": {
-            "type": "integer"
-          },
-          "recommendation": {
-            "type": "string"
-          }
+          "baseline_n": { "type": "integer" },
+          "candidate_n": { "type": "integer" },
+          "recommendation": { "type": "string" }
         }
       }
     }

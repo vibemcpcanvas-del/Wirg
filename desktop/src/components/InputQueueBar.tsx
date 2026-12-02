@@ -29,6 +29,7 @@ export function InputQueueBar({ queue, recentEvents }: InputQueueBarProps) {
               return (
                 <span key={item.id} className="contents">
                   <div
+                    title={`dwell ${item.dwell_ms}ms · flight ${item.flight_ms}ms · rollover ${item.rollover_ms}ms`}
                     className={`queue-tile relative px-3.5 py-2 rounded-lg border font-mono text-xs shrink-0 ${opacity} ${
                       isFront
                         ? "border-white bg-zinc-900 text-white"
@@ -42,7 +43,9 @@ export function InputQueueBar({ queue, recentEvents }: InputQueueBarProps) {
                     )}
                     <span className="font-semibold">[ {item.key.toUpperCase()} ]</span>{" "}
                     <span className="text-zinc-400">
-                      {isFront ? `${item.dwell_ms}ms · ready` : `+${item.offset_seconds.toFixed(2)}s`}
+                      {isFront
+                        ? `${item.dwell_ms}ms${item.rollover_ms > 0 ? ` · r${item.rollover_ms}ms` : ""} · ready`
+                        : `+${item.offset_seconds.toFixed(2)}s`}
                     </span>
                   </div>
                   {isFront && <span className="text-zinc-600 text-xs shrink-0">←</span>}

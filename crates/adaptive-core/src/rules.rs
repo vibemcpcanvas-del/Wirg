@@ -316,13 +316,13 @@ pub struct KeymapConfig {
     pub tracked_keys: Vec<String>,
     #[serde(default)]
     pub input_rules: Vec<InputRule>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub state_vars: Vec<StateVarDef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timer_pools: Vec<TimerPoolDef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reaction_windows: Vec<ReactionWindowDef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub behavior_rules: Vec<BehaviorRule>,
 }
 

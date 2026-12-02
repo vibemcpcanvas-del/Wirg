@@ -399,6 +399,10 @@ class KeymapConfig:
     shutdown_key: str = "PAUSE"
     tracked_keys: Sequence[str] = _TRACKED_KEY_NAMES
     input_rules: Sequence[InputRule] = ()
+    state_vars: Sequence[Mapping[str, object]] = ()
+    timer_pools: Sequence[Mapping[str, object]] = ()
+    reaction_windows: Sequence[Mapping[str, object]] = ()
+    behavior_rules: Sequence[Mapping[str, object]] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.action_keys, Mapping):
@@ -448,12 +452,28 @@ class KeymapConfig:
         if any(key not in available_keys or key in reserved_keys for rule in rules for key in rule.keys):
             raise ValueError("input rule keys must match an available action key or noise key")
         object.__setattr__(self, "input_rules", rules)
+        for ext_field in ("state_vars", "timer_pools", "reaction_windows", "behavior_rules"):
+            raw_ext = getattr(self, ext_field)
+            if isinstance(raw_ext, (str, bytes)) or not isinstance(raw_ext, Sequence):
+                raise TypeError(f"{ext_field} must be an array")
+            object.__setattr__(self, ext_field, tuple(dict(item) if isinstance(item, Mapping) else item for item in raw_ext))
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "KeymapConfig":
         if not isinstance(data, Mapping):
             raise ValueError("keymap JSON root must be an object")
-        allowed = {"action_keys", "noise_keys", "arm_toggle_key", "shutdown_key", "tracked_keys", "input_rules"}
+        allowed = {
+            "action_keys",
+            "noise_keys",
+            "arm_toggle_key",
+            "shutdown_key",
+            "tracked_keys",
+            "input_rules",
+            "state_vars",
+            "timer_pools",
+            "reaction_windows",
+            "behavior_rules",
+        }
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(f"unknown keymap fields: {', '.join(sorted(map(str, unknown)))}")
@@ -466,6 +486,10 @@ class KeymapConfig:
             shutdown_key=data.get("shutdown_key", "PAUSE"),
             tracked_keys=data.get("tracked_keys", _TRACKED_KEY_NAMES),
             input_rules=data.get("input_rules", ()),
+            state_vars=data.get("state_vars", ()),
+            timer_pools=data.get("timer_pools", ()),
+            reaction_windows=data.get("reaction_windows", ()),
+            behavior_rules=data.get("behavior_rules", ()),
         )
 
     @property
@@ -516,6 +540,10 @@ class KeymapConfig:
         }
         if self.input_rules:
             result["input_rules"] = [rule.to_mapping() for rule in self.input_rules]
+        for ext_field in ("state_vars", "timer_pools", "reaction_windows", "behavior_rules"):
+            ext_val = getattr(self, ext_field)
+            if ext_val:
+                result[ext_field] = [dict(item) if isinstance(item, Mapping) else item for item in ext_val]
         return result
 
 
@@ -589,4 +617,3 @@ def load_keymap(path: str | Path) -> KeymapConfig:
     if not isinstance(data, dict):
         raise ValueError("keymap JSON root must be an object")
     return KeymapConfig.from_mapping(data)
-

@@ -94,11 +94,12 @@ fn apply_project_to_runtime(state: &State<'_, AppState>, project: &Project) {
     // Always reset confirmation to false on project switch when targeting a real OS window.
     let confirmed = mode == TargetMode::Virtual;
     let _ = state.runtime.configure_target(mode, title, confirmed);
-    if !project.settings.assistant_model.trim().is_empty() {
+    let model_trimmed = project.settings.assistant_model.trim();
+    if SUPPORTED_MODELS.contains(&model_trimmed) {
         *state
             .selected_model
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = project.settings.assistant_model.clone();
+            .unwrap_or_else(|e| e.into_inner()) = model_trimmed.to_string();
     }
 }
 
@@ -197,6 +198,7 @@ pub fn save_project(
     title: Option<String>,
     rules: Option<Vec<InputRule>>,
     keymap_data: Option<crate::rules::KeymapConfig>,
+    graph_data: Option<Value>,
     chat_history: Option<Vec<Value>>,
     settings: Option<ProjectSettings>,
 ) -> Result<Project, String> {
@@ -213,6 +215,9 @@ pub fn save_project(
     }
     if let Some(new_rules) = rules {
         project.keymap_data.input_rules = new_rules;
+    }
+    if let Some(new_graph) = graph_data {
+        project.graph_data = new_graph;
     }
     if let Some(new_chat) = chat_history {
         project.chat_history = new_chat;
@@ -528,12 +533,23 @@ pub fn preview_input_queue(
     let project = store(&state)
         .load_project(&project_id)
         .map_err(|e| e.to_string())?;
-    let keys: Vec<String> = project
+    let mut keys: Vec<String> = project
         .keymap_data
         .input_rules
         .iter()
         .flat_map(|r| r.keys.iter().cloned())
         .collect();
+    for b_rule in &project.keymap_data.behavior_rules {
+        for effect in &b_rule.effects {
+            match effect {
+                crate::rules::BehaviorEffect::DispatchKeys { keys: eff_keys }
+                | crate::rules::BehaviorEffect::DispatchRandomKey { keys: eff_keys } => {
+                    keys.extend(eff_keys.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+    }
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -701,8 +717,15 @@ pub fn get_profiler_status(state: State<'_, AppState>) -> HabitProfilerStatus {
 }
 
 #[tauri::command]
-pub fn set_profiler_enabled(state: State<'_, AppState>, enabled: bool) -> HabitProfilerStatus {
-    state.profiler.set_enabled(enabled)
+pub fn set_profiler_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> HabitProfilerStatus {
+    use tauri::Emitter;
+    let res = state.profiler.set_enabled(enabled);
+    let _ = app.emit("collector://state", state.profiler.collector_status_response());
+    res
 }
 
 #[tauri::command]
@@ -716,8 +739,16 @@ pub fn set_telemetry_logging_enabled(
 #[tauri::command]
 pub fn ingest_habit_key_sample(
     state: State<'_, AppState>,
-    sample: KeystrokeSample,
+    mut sample: KeystrokeSample,
 ) -> HabitProfilerStatus {
+    let Ok(canonical_key) = crate::rules::normalize_key_name(&sample.key) else {
+        return state.profiler.status();
+    };
+    sample.key = canonical_key;
+    sample.prev_key = sample
+        .prev_key
+        .as_deref()
+        .and_then(|pk| crate::rules::normalize_key_name(pk).ok());
     if state.runtime.authority.state() != AuthorityState::Armed {
         if let Some(cal) = state.profiler.ingest_key_sample(sample) {
             let mut motor = state
@@ -750,8 +781,14 @@ pub fn ingest_habit_mouse_sample(
 }
 
 #[tauri::command]
-pub fn reset_habit_profiler(state: State<'_, AppState>) -> HabitProfilerStatus {
-    state.profiler.reset_collection()
+pub fn reset_habit_profiler(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> HabitProfilerStatus {
+    use tauri::Emitter;
+    let res = state.profiler.reset_collection();
+    let _ = app.emit("collector://state", state.profiler.collector_status_response());
+    res
 }
 
 #[tauri::command]
@@ -814,15 +851,27 @@ fn _default_model_check() -> &'static str {
 
 
 #[tauri::command]
-pub fn collector_start(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+pub fn collector_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> crate::hub_contract::CollectorStatusResponse {
+    use tauri::Emitter;
     state.profiler.set_enabled(true);
-    state.profiler.collector_status_response()
+    let status = state.profiler.collector_status_response();
+    let _ = app.emit("collector://state", &status);
+    status
 }
 
 #[tauri::command]
-pub fn collector_pause(state: State<'_, AppState>) -> crate::hub_contract::CollectorStatusResponse {
+pub fn collector_pause(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> crate::hub_contract::CollectorStatusResponse {
+    use tauri::Emitter;
     state.profiler.set_enabled(false);
-    state.profiler.collector_status_response()
+    let status = state.profiler.collector_status_response();
+    let _ = app.emit("collector://state", &status);
+    status
 }
 
 #[tauri::command]
@@ -889,41 +938,20 @@ pub async fn promote_calibration_artifact(
     let runtime = Arc::clone(&state.runtime);
     let workspace = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let src = std::path::PathBuf::from(artifact_path.trim());
-        if src.extension().and_then(|s| s.to_str()) != Some("armtpp") {
-            return Err("artifact_path must have .armtpp extension (Fail-Closed)".into());
-        }
-        let meta = std::fs::metadata(&src)
-            .map_err(|e| format!("failed to stat artifact: {e}"))?;
-        if meta.len() > 16 * 1024 * 1024 {
-            return Err("artifact exceeds 16 MiB safety limit (Fail-Closed)".into());
-        }
-        let bytes = std::fs::read(&src).map_err(|e| format!("failed to read artifact: {e}"))?;
-        let manifest: crate::motor_onnx::NeuralPolicyManifest =
-            serde_json::from_str(&manifest_json)
-                .map_err(|e| format!("invalid neural policy manifest JSON: {e}"))?;
-        let declared_sha = manifest.artifact_sha256.trim().to_ascii_lowercase();
-        if declared_sha.is_empty() {
-            return Err("artifact_sha256 must be non-empty (Fail-Closed)".into());
-        }
-        let actual_sha = crate::self_calibrate::sha256_hex(&bytes);
-        if actual_sha != declared_sha {
-            return Err(format!(
-                "artifact SHA-256 mismatch (Fail-Closed): expected {declared_sha}, got {actual_sha}"
-            ));
-        }
-        {
-            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
-            m.load_neural_artifact(&bytes, manifest.clone())?;
-        }
+        let (bytes, manifest) =
+            validate_and_read_calibration_artifact(&artifact_path, &manifest_json)?;
         let target_dir = workspace.join(".adaptive-runner").join("models");
-        let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
-        let target_manifest = target_dir.join("manifest.json");
-        crate::self_calibrate::atomic_write_with_rollback(&target_bin, &bytes)
-            .map_err(|e| format!("failed to persist artifact: {e}"))?;
-        if let Err(e) = crate::self_calibrate::atomic_write_with_rollback(&target_manifest, manifest_json.as_bytes()) {
+        persist_calibration_pair_atomic(&target_dir, &bytes, &manifest_json)?;
+        let load_res = {
+            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
+            m.load_neural_artifact(&bytes, manifest)
+        };
+        if let Err(e) = load_res {
+            let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
+            let target_manifest = target_dir.join("manifest.json");
             let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
-            return Err(format!("failed to persist manifest: {e}"));
+            let _ = crate::self_calibrate::rollback_from_prev(&target_manifest);
+            return Err(e);
         }
         Ok(runtime.motor_policy_stats())
     })
@@ -1056,38 +1084,7 @@ pub async fn rollback_calibration_artifact(
     let workspace = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let model_dir = workspace.join(".adaptive-runner").join("models");
-        let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
-        let model_manifest = model_dir.join("manifest.json");
-        let prev_bin = model_bin.with_extension("armtpp.prev");
-        let prev_manifest = model_manifest.with_extension("json.prev");
-
-        if !prev_bin.exists() || !prev_manifest.exists() {
-            return Err("no previous calibration backup (.prev) available to restore".into());
-        }
-
-        // Pre-validate .prev pair BEFORE mutating live model files (Fail-Closed).
-        let bytes = std::fs::read(&prev_bin)
-            .map_err(|e| format!("failed to read .prev artifact: {e}"))?;
-        let m_str = std::fs::read_to_string(&prev_manifest)
-            .map_err(|e| format!("failed to read .prev manifest: {e}"))?;
-        let manifest: crate::motor_onnx::NeuralPolicyManifest = serde_json::from_str(&m_str)
-            .map_err(|e| format!(".prev manifest JSON invalid: {e}"))?;
-
-        let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
-        let actual = crate::self_calibrate::sha256_hex(&bytes);
-        if expected.is_empty() || actual != expected {
-            return Err(".prev artifact failed SHA-256 verification (Fail-Closed)".into());
-        }
-        crate::motor_onnx::GruMixLogNormWeights::from_bytes(&bytes)
-            .map_err(|e| format!(".prev artifact weights invalid (Fail-Closed): {e}"))?;
-
-        let rolled_bin = crate::self_calibrate::rollback_from_prev(&model_bin)
-            .map_err(|e| format!("failed to roll back artifact binary: {e}"))?;
-        let rolled_manifest = crate::self_calibrate::rollback_from_prev(&model_manifest)
-            .map_err(|e| format!("failed to roll back manifest: {e}"))?;
-        if !rolled_bin || !rolled_manifest {
-            return Err("no previous calibration backup (.prev) available to restore".into());
-        }
+        let (bytes, manifest) = rollback_calibration_pair_fail_closed(&model_dir)?;
 
         {
             let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
@@ -1134,4 +1131,198 @@ pub async fn check_calibration_drift(
     })
     .await
     .map_err(|e| format!("drift check worker panicked: {e}"))?
+}
+
+const MAX_CALIBRATION_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn validate_and_read_calibration_artifact(
+    artifact_path: &str,
+    manifest_json: &str,
+) -> Result<(Vec<u8>, crate::motor_onnx::NeuralPolicyManifest), String> {
+    let src = std::path::PathBuf::from(artifact_path.trim());
+    if src.extension().and_then(|s| s.to_str()) != Some("armtpp") {
+        return Err("artifact_path must have .armtpp extension (Fail-Closed)".into());
+    }
+    let canonical = std::fs::canonicalize(&src)
+        .map_err(|e| format!("failed to resolve artifact path: {e}"))?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("failed to stat artifact: {e}"))?;
+    if !meta.is_file() {
+        return Err("artifact_path must reference a regular file (Fail-Closed)".into());
+    }
+    if meta.len() > MAX_CALIBRATION_ARTIFACT_BYTES {
+        return Err("artifact exceeds 16 MiB safety limit (Fail-Closed)".into());
+    }
+    let bytes = std::fs::read(&canonical)
+        .map_err(|e| format!("failed to read artifact: {e}"))?;
+    if (bytes.len() as u64) > MAX_CALIBRATION_ARTIFACT_BYTES {
+        return Err("artifact exceeds 16 MiB safety limit (Fail-Closed)".into());
+    }
+    let manifest: crate::motor_onnx::NeuralPolicyManifest =
+        serde_json::from_str(manifest_json)
+            .map_err(|e| format!("invalid neural policy manifest JSON: {e}"))?;
+    let declared_sha = manifest.artifact_sha256.trim().to_ascii_lowercase();
+    if declared_sha.is_empty() {
+        return Err("artifact_sha256 must be non-empty (Fail-Closed)".into());
+    }
+    let actual_sha = crate::self_calibrate::sha256_hex(&bytes);
+    if actual_sha != declared_sha {
+        return Err(format!(
+            "artifact SHA-256 mismatch (Fail-Closed): expected {declared_sha}, got {actual_sha}"
+        ));
+    }
+    crate::motor_onnx::GruMixLogNormWeights::from_bytes(&bytes)
+        .map_err(|e| format!("artifact weights invalid (Fail-Closed): {e}"))?;
+    Ok((bytes, manifest))
+}
+
+pub(crate) fn persist_calibration_pair_atomic(
+    model_dir: &std::path::Path,
+    bytes: &[u8],
+    manifest_json: &str,
+) -> Result<(), String> {
+    let target_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+    let target_manifest = model_dir.join("manifest.json");
+    let had_existing_bin = target_bin.exists();
+    crate::self_calibrate::atomic_write_with_rollback(&target_bin, bytes)
+        .map_err(|e| format!("failed to persist artifact: {e}"))?;
+    if let Err(e) =
+        crate::self_calibrate::atomic_write_with_rollback(&target_manifest, manifest_json.as_bytes())
+    {
+        if had_existing_bin {
+            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
+        } else {
+            let _ = std::fs::remove_file(&target_bin);
+        }
+        return Err(format!("failed to persist manifest: {e}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn rollback_calibration_pair_fail_closed(
+    model_dir: &std::path::Path,
+) -> Result<(Vec<u8>, crate::motor_onnx::NeuralPolicyManifest), String> {
+    let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+    let model_manifest = model_dir.join("manifest.json");
+    let prev_bin = model_bin.with_extension("armtpp.prev");
+    let prev_manifest = model_manifest.with_extension("json.prev");
+
+    if !prev_bin.exists() || !prev_manifest.exists() {
+        return Err("no previous calibration backup (.prev) available to restore".into());
+    }
+
+    let bytes = std::fs::read(&prev_bin)
+        .map_err(|e| format!("failed to read .prev artifact: {e}"))?;
+    let m_str = std::fs::read_to_string(&prev_manifest)
+        .map_err(|e| format!("failed to read .prev manifest: {e}"))?;
+    let manifest: crate::motor_onnx::NeuralPolicyManifest = serde_json::from_str(&m_str)
+        .map_err(|e| format!(".prev manifest JSON invalid: {e}"))?;
+
+    let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
+    let actual = crate::self_calibrate::sha256_hex(&bytes);
+    if expected.is_empty() || actual != expected {
+        return Err(".prev artifact failed SHA-256 verification (Fail-Closed)".into());
+    }
+    crate::motor_onnx::GruMixLogNormWeights::from_bytes(&bytes)
+        .map_err(|e| format!(".prev artifact weights invalid (Fail-Closed): {e}"))?;
+
+    let rolled_bin = crate::self_calibrate::rollback_from_prev(&model_bin)
+        .map_err(|e| format!("failed to roll back artifact binary: {e}"))?;
+    let rolled_manifest = crate::self_calibrate::rollback_from_prev(&model_manifest)
+        .map_err(|e| format!("failed to roll back manifest: {e}"))?;
+    if !rolled_bin || !rolled_manifest {
+        return Err("no previous calibration backup (.prev) available to restore".into());
+    }
+    Ok((bytes, manifest))
+}
+
+#[cfg(test)]
+mod v34_hardening_tests {
+    use super::*;
+
+    fn make_valid_armt_blob(val: f32) -> Vec<u8> {
+        let param_count: u32 = 74_616;
+        let mut buf = Vec::with_capacity(12 + (param_count as usize) * 4);
+        buf.extend_from_slice(b"ARMT");
+        buf.extend_from_slice(&(1u32).to_le_bytes());
+        buf.extend_from_slice(&param_count.to_le_bytes());
+        for _ in 0..param_count {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf
+    }
+
+    fn make_manifest_json(sha: &str) -> String {
+        serde_json::json!({
+            "architecture": "gru_mixlognorm_h64_l2_k8",
+            "param_count": 74616,
+            "precision": "fp32",
+            "artifact_sha256": sha,
+            "min_samples_required": 50,
+            "user_film_embedding": vec![0.0_f32; 16],
+            "lora_merged": false
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn reject_non_armtpp_extension_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("wirg_ext_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("model.bin");
+        std::fs::write(&bad, b"ARMT").unwrap();
+        let err = validate_and_read_calibration_artifact(bad.to_str().unwrap(), "{}").unwrap_err();
+        assert!(err.contains(".armtpp"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_oversized_artifact_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("wirg_size_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let big = dir.join("oversized.armtpp");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_CALIBRATION_ARTIFACT_BYTES + 1).unwrap();
+        let err = validate_and_read_calibration_artifact(big.to_str().unwrap(), "{}").unwrap_err();
+        assert!(err.contains("16 MiB"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_corrupted_prev_preserves_live_files_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("wirg_rb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let live_blob = make_valid_armt_blob(0.01);
+        let live_sha = crate::self_calibrate::sha256_hex(&live_blob);
+        let live_man = make_manifest_json(&live_sha);
+        persist_calibration_pair_atomic(&dir, &live_blob, &live_man).unwrap();
+
+        // Write a corrupted .prev pair (SHA mismatch)
+        std::fs::write(dir.join("mtpp_v3_fp32.armtpp.prev"), b"corrupted").unwrap();
+        std::fs::write(dir.join("manifest.json.prev"), &live_man).unwrap();
+
+        let err = rollback_calibration_pair_fail_closed(&dir).unwrap_err();
+        assert!(err.contains("SHA-256"));
+
+        // Verify live files were NOT touched or overwritten
+        assert_eq!(std::fs::read(dir.join("mtpp_v3_fp32.armtpp")).unwrap(), live_blob);
+        assert_eq!(std::fs::read_to_string(dir.join("manifest.json")).unwrap(), live_man);
+
+        // Now promote a second valid artifact and verify clean rollback to live_blob
+        let next_blob = make_valid_armt_blob(0.02);
+        let next_sha = crate::self_calibrate::sha256_hex(&next_blob);
+        let next_man = make_manifest_json(&next_sha);
+        let next_src = dir.join("candidate.armtpp");
+        std::fs::write(&next_src, &next_blob).unwrap();
+        let (validated, _) =
+            validate_and_read_calibration_artifact(next_src.to_str().unwrap(), &next_man).unwrap();
+        persist_calibration_pair_atomic(&dir, &validated, &next_man).unwrap();
+
+        let (restored, restored_man) = rollback_calibration_pair_fail_closed(&dir).unwrap();
+        assert_eq!(restored, live_blob);
+        assert_eq!(restored_man.artifact_sha256, live_sha);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

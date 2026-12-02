@@ -99,7 +99,7 @@ export interface Project {
   meta: ProjectMeta;
   keymap_data: KeymapConfig;
   graph_data: Record<string, unknown>;
-  chat_history: Record<string, unknown>[];
+  chat_history: ChatEntry[];
   settings?: ProjectSettings;
   context_memory?: ProjectContextMemory;
 }
@@ -121,6 +121,8 @@ export interface QueuedInputItem {
   id: string;
   key: string;
   dwell_ms: number;
+  flight_ms: number;
+  rollover_ms: number;
   offset_seconds: number;
 }
 
@@ -170,6 +172,19 @@ export interface AssistantProposal {
   remove_behavior_rules?: string[];
   used_remote_llm: boolean;
   model_used: string;
+}
+
+export type ProposalResolution = "applied" | "cancelled";
+
+export interface StoredAssistantProposal extends AssistantProposal {
+  resolved?: ProposalResolution;
+}
+
+export interface ChatEntry {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  proposal?: StoredAssistantProposal;
 }
 
 export interface AssistantStatus {
@@ -312,7 +327,7 @@ export async function saveProjectRules(projectId: string, rules: InputRule[]): P
 
 export async function saveProjectChat(
   projectId: string,
-  chatHistory: Record<string, unknown>[]
+  chatHistory: ChatEntry[]
 ): Promise<Project> {
   if (!isTauriRuntime()) {
     const target = FALLBACK_PROJECTS.find((p) => p.meta.project_id === projectId) ?? FALLBACK_PROJECTS[0];
@@ -327,7 +342,8 @@ export async function saveProject(params: {
   title?: string;
   rules?: InputRule[];
   keymapData?: KeymapConfig;
-  chatHistory?: Record<string, unknown>[];
+  graphData?: Record<string, unknown>;
+  chatHistory?: ChatEntry[];
   settings?: ProjectSettings;
 }): Promise<Project> {
   if (!isTauriRuntime()) {
@@ -336,6 +352,7 @@ export async function saveProject(params: {
     if (params.title) target.meta.title = params.title;
     if (params.keymapData) target.keymap_data = { ...params.keymapData };
     if (params.rules) target.keymap_data = { ...target.keymap_data, input_rules: params.rules };
+    if (params.graphData) target.graph_data = { ...params.graphData };
     if (params.chatHistory) target.chat_history = [...params.chatHistory];
     if (params.settings) target.settings = { ...params.settings };
     return { ...target };
@@ -345,6 +362,7 @@ export async function saveProject(params: {
     title: params.title,
     rules: params.rules,
     keymapData: params.keymapData,
+    graphData: params.graphData,
     chatHistory: params.chatHistory,
     settings: params.settings,
   });
@@ -454,6 +472,8 @@ export async function previewInputQueue(projectId: string): Promise<QueuedInputI
       id: `q-${i}`,
       key: r.keys[0] ?? "d",
       dwell_ms: 58,
+      flight_ms: 190,
+      rollover_ms: 0,
       offset_seconds: Number((i * 0.42).toFixed(2)),
     }));
   }
@@ -830,14 +850,20 @@ export interface PlatformCapabilities {
 
 export interface CollectorStatusResponse {
   enabled: boolean;
-  state: string;
+  state: "off" | "collecting" | "auto_paused_converged";
   gate_state: "armed" | "draining" | "disarmed_clean" | "human_collectable";
   keyboard_samples: number;
   mouse_samples: number;
   convergence_progress: number;
   provenance_stats: ProvenanceStats;
-  rotated_archive_count?: number;
-  state_seq?: number;
+  rotated_archive_count: number;
+  state_seq: number;
+}
+
+export interface HubModuleSummary {
+  name: string;
+  status: string;
+  independent_lifecycle: boolean;
 }
 
 export interface HubHealthResponse {
@@ -845,8 +871,8 @@ export interface HubHealthResponse {
   runner_armed: boolean;
   collector_enabled: boolean;
   motor_stats: PolicyObservabilityStats;
-  modules: Array<{ name: string; status: string; independent_lifecycle: boolean }>;
-  state_seq?: number;
+  modules: HubModuleSummary[];
+  state_seq: number;
 }
 
 export async function collectorStart(): Promise<CollectorStatusResponse> {
@@ -1033,6 +1059,8 @@ export interface IntegrityTelemetry {
 export interface IntegrityReport {
   periodic_collapse: boolean;
   fixed_035_artifact: boolean;
+  fixed_interval_fraction: number;
+  action_entropy: number;
   entropy_collapse: boolean;
   missing_stale_rate: number;
   max_lock_step_jitter: number;
@@ -1044,7 +1072,7 @@ export interface IntegrityReport {
 export interface PointerStep {
   dx: number;
   dy: number;
-  delay_ms: number;
+  dt_ms: number;
 }
 
 export interface KeystrokeSampleInput {
@@ -1067,6 +1095,8 @@ export async function evaluateCadenceGuard(
     return {
       periodic_collapse: false,
       fixed_035_artifact: false,
+      fixed_interval_fraction: 0,
+      action_entropy: 0,
       entropy_collapse: false,
       missing_stale_rate: 0,
       max_lock_step_jitter: 0,
@@ -1101,4 +1131,97 @@ export async function previewMouseTrajectory(
     targetDy,
     durationMs,
   });
+}
+
+export interface ProblemDetails {
+  type: string;
+  title: string;
+  status: number;
+  detail?: string | null;
+  instance?: string | null;
+}
+
+const DOM_CODE_TO_CANONICAL: Record<string, string> = {
+  ArrowUp: "UP",
+  ArrowDown: "DOWN",
+  ArrowLeft: "LEFT",
+  ArrowRight: "RIGHT",
+  ShiftLeft: "LSHIFT",
+  ShiftRight: "RSHIFT",
+  ControlLeft: "LCTRL",
+  ControlRight: "RCTRL",
+  AltLeft: "LALT",
+  AltRight: "RALT",
+  MetaLeft: "LWIN",
+  MetaRight: "RWIN",
+  ContextMenu: "MENU",
+  Space: "SPACE",
+  Enter: "ENTER",
+  Escape: "ESC",
+  Tab: "TAB",
+  Backspace: "BACKSPACE",
+  Delete: "DELETE",
+  Insert: "INSERT",
+  Home: "HOME",
+  End: "END",
+  PageUp: "PAGE_UP",
+  PageDown: "PAGE_DOWN",
+  CapsLock: "CAPS_LOCK",
+  Pause: "PAUSE",
+  PrintScreen: "PRINT_SCREEN",
+  ScrollLock: "SCROLL_LOCK",
+  NumLock: "NUM_LOCK",
+  KanaMode: "HANGUL",
+  HangulMode: "HANGUL",
+  Lang1: "HANGUL",
+  HanjaMode: "HANJA",
+  Lang2: "HANJA",
+  Backquote: "GRAVE",
+  Minus: "MINUS",
+  Equal: "EQUAL",
+  BracketLeft: "LBRACKET",
+  BracketRight: "RBRACKET",
+  Backslash: "BACKSLASH",
+  Semicolon: "SEMICOLON",
+  Quote: "APOSTROPHE",
+  Comma: "COMMA",
+  Period: "PERIOD",
+  Slash: "SLASH",
+  Numpad0: "NUMPAD0",
+  Numpad1: "NUMPAD1",
+  Numpad2: "NUMPAD2",
+  Numpad3: "NUMPAD3",
+  Numpad4: "NUMPAD4",
+  Numpad5: "NUMPAD5",
+  Numpad6: "NUMPAD6",
+  Numpad7: "NUMPAD7",
+  Numpad8: "NUMPAD8",
+  Numpad9: "NUMPAD9",
+  NumpadEnter: "NUMPAD_ENTER",
+  NumpadAdd: "NUMPAD_ADD",
+  NumpadSubtract: "NUMPAD_SUB",
+  NumpadMultiply: "NUMPAD_MUL",
+  NumpadDivide: "NUMPAD_DIV",
+  NumpadDecimal: "NUMPAD_DEC",
+};
+
+export function toCanonicalKeyName(input: { code?: string; key?: string }): string | null {
+  const code = (input.code ?? "").trim();
+  if (code && code in DOM_CODE_TO_CANONICAL) {
+    return DOM_CODE_TO_CANONICAL[code];
+  }
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3).toLowerCase();
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return code.slice(5);
+  }
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    return code;
+  }
+  const key = input.key ?? "";
+  if (key === " ") return "SPACE";
+  if (/^[a-zA-Z]$/.test(key)) return key.toLowerCase();
+  if (/^[0-9]$/.test(key)) return key;
+  return null;
 }

@@ -21,6 +21,16 @@ def _is_loopback_http_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-Closed redirect handler preventing loopback-to-external SSRF redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise ValueError(f"watcher HTTP redirects are disabled (Fail-Closed): {code} -> {newurl!r}")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 @dataclass(frozen=True)
 class GateDecision:
     halt: bool
@@ -74,7 +84,7 @@ class HttpWatcherGateAdapter:
         )
         if self._opener is not None:
             return self._opener(req, timeout=self.timeout_seconds)
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_seconds) as resp:
             return resp.read()
 
     def probe_status(self) -> dict[str, Any]:

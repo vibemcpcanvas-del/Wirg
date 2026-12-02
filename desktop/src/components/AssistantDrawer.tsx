@@ -117,26 +117,26 @@ export function AssistantDrawer({
               (() => {
                 const p = msg.proposal;
                 const removalLabels = [
-                  ...(p.removeRuleKeys ?? []).map((k) => `키 ${k.toUpperCase()}`),
-                  ...(p.removeStateVars ?? []).map((v) => `변수 ${v}`),
-                  ...(p.removeTimerPools ?? []).map((id) => `풀 ${id}`),
-                  ...(p.removeReactionWindows ?? []).map((id) => `반응창 ${id}`),
-                  ...(p.removeBehaviorRules ?? []).map((id) => `규칙 ${id}`),
+                  ...(p.remove_rule_keys ?? []).map((k) => `키 ${k.toUpperCase()}`),
+                  ...(p.remove_state_vars ?? []).map((v) => `변수 ${v}`),
+                  ...(p.remove_timer_pools ?? []).map((id) => `풀 ${id}`),
+                  ...(p.remove_reaction_windows ?? []).map((id) => `반응창 ${id}`),
+                  ...(p.remove_behavior_rules ?? []).map((id) => `규칙 ${id}`),
                 ];
                 const totalChanges =
-                  (p.rules?.length ?? 0) +
-                  (p.behaviorRules?.length ?? 0) +
+                  (p.proposed_rules?.length ?? 0) +
+                  (p.proposed_behavior_rules?.length ?? 0) +
                   removalLabels.length;
                 const hasAnyChange =
                   totalChanges > 0 ||
-                  (p.stateVars?.length ?? 0) > 0 ||
-                  (p.timerPools?.length ?? 0) > 0 ||
-                  (p.reactionWindows?.length ?? 0) > 0;
+                  (p.proposed_state_vars?.length ?? 0) > 0 ||
+                  (p.proposed_timer_pools?.length ?? 0) > 0 ||
+                  (p.proposed_reaction_windows?.length ?? 0) > 0;
                 if (!hasAnyChange) return null;
                 return (
                 <div className="mt-2.5 pt-2.5 border-t border-zinc-800 flex flex-col gap-2">
                   <div className="flex flex-col gap-1">
-                    {(p.rules ?? []).map((rule, ruleIndex) => (
+                    {(p.proposed_rules ?? []).map((rule, ruleIndex) => (
                       <div
                         key={ruleIndex}
                         className="text-[11px] font-mono text-zinc-100 bg-zinc-900/90 border border-zinc-800 rounded px-2 py-1"
@@ -144,15 +144,15 @@ export function AssistantDrawer({
                         + {formatRuleLabel(rule)}
                       </div>
                     ))}
-                    {((p.behaviorRules?.length ?? 0) > 0 ||
-                      (p.stateVars?.length ?? 0) > 0 ||
-                      (p.timerPools?.length ?? 0) > 0 ||
-                      (p.reactionWindows?.length ?? 0) > 0) && (
+                    {((p.proposed_behavior_rules?.length ?? 0) > 0 ||
+                      (p.proposed_state_vars?.length ?? 0) > 0 ||
+                      (p.proposed_timer_pools?.length ?? 0) > 0 ||
+                      (p.proposed_reaction_windows?.length ?? 0) > 0) && (
                       <div className="text-[11px] font-mono text-emerald-300 bg-zinc-900/90 border border-zinc-800 rounded px-2 py-1">
-                        상태 규칙 {p.behaviorRules?.length ?? 0}개 · 변수{" "}
-                        {p.stateVars?.length ?? 0} · 타이머 풀{" "}
-                        {p.timerPools?.length ?? 0} · 반응창{" "}
-                        {p.reactionWindows?.length ?? 0}
+                        상태 규칙 {p.proposed_behavior_rules?.length ?? 0}개 · 변수{" "}
+                        {p.proposed_state_vars?.length ?? 0} · 타이머 풀{" "}
+                        {p.proposed_timer_pools?.length ?? 0} · 반응창{" "}
+                        {p.proposed_reaction_windows?.length ?? 0}
                       </div>
                     )}
                     {removalLabels.length > 0 && (

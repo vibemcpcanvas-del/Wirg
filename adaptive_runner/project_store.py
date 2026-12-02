@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,20 @@ class Project:
     keymap_data: dict
     graph_data: dict
     chat_history: list[dict]
+    settings: dict[str, Any] = field(
+        default_factory=lambda: {
+            "target_mode": "virtual",
+            "target_window": "Sandbox (Virtual)",
+            "assistant_model": "gpt-6-luna",
+        }
+    )
+    context_memory: dict[str, Any] = field(
+        default_factory=lambda: {
+            "rolling_summary": "",
+            "summarized_turn_count": 0,
+            "domain_notes": [],
+        }
+    )
 
 
 class ProjectStore:
@@ -118,6 +132,26 @@ class ProjectStore:
             raise ValueError("project files must contain JSON objects")
         if not isinstance(chat_history, list) or any(not isinstance(entry, dict) for entry in chat_history):
             raise ValueError("chat history entries must be JSON objects")
+        settings_path = directory / "settings.json"
+        settings = (
+            json.loads(settings_path.read_text(encoding="utf-8"))
+            if settings_path.exists()
+            else {
+                "target_mode": "virtual",
+                "target_window": "Sandbox (Virtual)",
+                "assistant_model": "gpt-6-luna",
+            }
+        )
+        memory_path = directory / "context-memory.json"
+        context_memory = (
+            json.loads(memory_path.read_text(encoding="utf-8"))
+            if memory_path.exists()
+            else {
+                "rolling_summary": "",
+                "summarized_turn_count": 0,
+                "domain_notes": [],
+            }
+        )
         return Project(
             meta=ProjectMeta(
                 project_id=project_id,
@@ -127,6 +161,8 @@ class ProjectStore:
             keymap_data=keymap_data,
             graph_data=graph_data,
             chat_history=chat_history,
+            settings=settings if isinstance(settings, dict) else {},
+            context_memory=context_memory if isinstance(context_memory, dict) else {},
         )
 
     def save_project(self, project: Project) -> None:
@@ -134,6 +170,8 @@ class ProjectStore:
         self._write_atomic(directory / "meta.json", {"title": project.meta.title, "order": project.meta.order})
         self._write_atomic(directory / "keymap.json", project.keymap_data)
         self._write_atomic(directory / "graph.json", project.graph_data)
+        self._write_atomic(directory / "settings.json", project.settings)
+        self._write_atomic(directory / "context-memory.json", project.context_memory)
         chat_content = "".join(
             json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
             for entry in project.chat_history
