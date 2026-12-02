@@ -1077,6 +1077,7 @@ export interface PointerStep {
 
 export interface KeystrokeSampleInput {
   key: string;
+  prev_key?: string | null;
   dwell_ms: number;
   flight_ms: number;
 }

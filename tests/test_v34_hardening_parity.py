@@ -97,6 +97,14 @@ class TestV34HardeningParity(unittest.TestCase):
             "http://localhost.attacker.example:8000",
             "http://169.254.169.254/latest/meta-data",
             "http://127.0.0.1.evil.com",
+            "http://0.0.0.0:8000",
+            "http://127.0.0.2:8000",
+            "http://[::ffff:127.0.0.1]:8000",
+            "http://localhost.:8000",
+            "http://user:pass@127.0.0.1:8000",
+            "http://127.0.0.1:8000?redirect=1",
+            "http://127.0.0.1:8000#frag",
+            "http://127.0.0.1:8000\\@evil.com",
             "file:///etc/passwd",
             "ftp://127.0.0.1:21",
         ]
@@ -107,6 +115,14 @@ class TestV34HardeningParity(unittest.TestCase):
         for ok_url in ("http://127.0.0.1:8000", "http://localhost:8000", "http://[::1]:8000"):
             adapter = HttpWatcherGateAdapter(base_url=ok_url)
             self.assertEqual(adapter.base_url, ok_url)
+
+        # Verify ProxyHandler is explicitly disabled (empty proxies dict) on _NO_REDIRECT_OPENER
+        from adaptive_runner.vision_bridge import _NO_REDIRECT_OPENER
+        import urllib.request
+
+        proxy_handlers = [h for h in _NO_REDIRECT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        for handler in proxy_handlers:
+            self.assertEqual(handler.proxies, {})
 
         # Verify loopback HTTP 302 redirect to external metadata IP is blocked Fail-Closed
         srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectToMetadataHandler)

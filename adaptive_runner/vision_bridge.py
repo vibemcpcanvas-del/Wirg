@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,11 +16,39 @@ DEFAULT_WATCHER_BASE_URL = "http://127.0.0.1:8000"
 
 
 def _is_loopback_http_url(url: str) -> bool:
-    parsed = urllib.parse.urlparse(url.strip())
+    cleaned = url.strip()
+    if not cleaned or "\\" in cleaned:
+        return False
+    parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("http", "https"):
         return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
     host = (parsed.hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1")
+    if host in ("127.0.0.1", "::1"):
+        return True
+    if host == "localhost":
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        if not infos:
+            return False
+        for info in infos:
+            raw_ip = str(info[4][0]).split("%", 1)[0]
+            try:
+                if not ipaddress.ip_address(raw_ip).is_loopback:
+                    return False
+            except ValueError:
+                return False
+        return True
+    return False
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -28,7 +58,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise ValueError(f"watcher HTTP redirects are disabled (Fail-Closed): {code} -> {newurl!r}")
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+# Explicitly disable ProxyHandler so HTTP_PROXY/HTTPS_PROXY cannot exfiltrate loopback traffic.
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler,
+)
 
 
 @dataclass(frozen=True)

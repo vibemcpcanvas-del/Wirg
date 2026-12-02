@@ -321,7 +321,7 @@ impl HumanMotorEngine {
         manifest: NeuralPolicyManifest,
     ) -> Result<(), String> {
         // Phase 25 (RT-23): Fail-Closed — never skip SHA-256 verification when digest is empty.
-        let expected = manifest.artifact_sha256.trim();
+        let expected = manifest.artifact_sha256.trim().to_ascii_lowercase();
         if expected.is_empty() {
             return Err("neural artifact manifest missing required artifact_sha256".into());
         }

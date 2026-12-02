@@ -42,7 +42,7 @@ export function HubControlStrip({
 
   const applyFenced = (res: CollectorStatusResponse) => {
     const seq = res.state_seq;
-    if (seq > 0 && seq < lastSeqRef.current) return;
+    if (seq > 0 && seq <= lastSeqRef.current) return;
     if (seq > 0) lastSeqRef.current = seq;
     setCollector(res);
     onCollectorUpdatedRef.current?.(res);

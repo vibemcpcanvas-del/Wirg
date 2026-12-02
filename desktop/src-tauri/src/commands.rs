@@ -941,16 +941,14 @@ pub async fn promote_calibration_artifact(
         let (bytes, manifest) =
             validate_and_read_calibration_artifact(&artifact_path, &manifest_json)?;
         let target_dir = workspace.join(".adaptive-runner").join("models");
-        persist_calibration_pair_atomic(&target_dir, &bytes, &manifest_json)?;
+        let (had_bin, had_manifest) =
+            persist_calibration_pair_atomic(&target_dir, &bytes, &manifest_json)?;
         let load_res = {
             let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
             m.load_neural_artifact(&bytes, manifest)
         };
         if let Err(e) = load_res {
-            let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
-            let target_manifest = target_dir.join("manifest.json");
-            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
-            let _ = crate::self_calibrate::rollback_from_prev(&target_manifest);
+            restore_or_cleanup_calibration_pair(&target_dir, had_bin, had_manifest);
             return Err(e);
         }
         Ok(runtime.motor_policy_stats())
@@ -1045,20 +1043,17 @@ pub async fn run_native_calibration(
             lora_merged: core_manifest.lora_merged,
         };
 
-        {
-            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
-            m.load_neural_artifact(&bytes, neural_manifest.clone())?;
-        }
-
-        let target_bin = target_dir.join("mtpp_v3_fp32.armtpp");
-        let target_manifest = target_dir.join("manifest.json");
-        let manifest_json = serde_json::to_vec_pretty(&neural_manifest)
+        let manifest_json = serde_json::to_string_pretty(&neural_manifest)
             .map_err(|e| format!("failed to serialize neural manifest: {e}"))?;
-        crate::self_calibrate::atomic_write_with_rollback(&target_bin, &bytes)
-            .map_err(|e| format!("failed to persist calibrated weights: {e}"))?;
-        if let Err(e) = crate::self_calibrate::atomic_write_with_rollback(&target_manifest, &manifest_json) {
-            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
-            return Err(format!("failed to persist neural manifest: {e}"));
+        let (had_bin, had_manifest) =
+            persist_calibration_pair_atomic(&target_dir, &bytes, &manifest_json)?;
+        let load_res = {
+            let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
+            m.load_neural_artifact(&bytes, neural_manifest.clone())
+        };
+        if let Err(e) = load_res {
+            restore_or_cleanup_calibration_pair(&target_dir, had_bin, had_manifest);
+            return Err(e);
         }
 
         Ok(NativeCalibrationReport {
@@ -1084,11 +1079,16 @@ pub async fn rollback_calibration_artifact(
     let workspace = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let model_dir = workspace.join(".adaptive-runner").join("models");
-        let (bytes, manifest) = rollback_calibration_pair_fail_closed(&model_dir)?;
+        let (bytes, manifest, prev_live_bin, prev_live_manifest) =
+            rollback_calibration_pair_with_snapshot(&model_dir)?;
 
-        {
+        let load_res = {
             let mut m = runtime.motor.lock().unwrap_or_else(|e| e.into_inner());
-            m.load_neural_artifact(&bytes, manifest)?;
+            m.load_neural_artifact(&bytes, manifest)
+        };
+        if let Err(e) = load_res {
+            restore_live_snapshot(&model_dir, prev_live_bin.as_deref(), prev_live_manifest.as_deref());
+            return Err(e);
         }
         Ok(runtime.motor_policy_stats())
     })
@@ -1135,6 +1135,96 @@ pub async fn check_calibration_drift(
 
 const MAX_CALIBRATION_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 
+fn append_prev_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".prev");
+    std::path::PathBuf::from(os)
+}
+
+fn read_bounded_file(path: &std::path::Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} must reference a regular file (Fail-Closed)"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{label} exceeds 16 MiB safety limit (Fail-Closed)"));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {label}: {e}"))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!("{label} exceeds 16 MiB safety limit (Fail-Closed)"));
+    }
+    Ok(bytes)
+}
+
+fn write_secure_with_prev(target: &std::path::Path, data: &[u8], label: &str) -> Result<(), String> {
+    if target.exists() {
+        let existing = read_bounded_file(target, MAX_CALIBRATION_ARTIFACT_BYTES, label)?;
+        let prev = append_prev_path(target);
+        crate::security_io::write_secure_atomic(&prev, &existing)
+            .map_err(|e| format!("failed to back up {label} to .prev: {e}"))?;
+    }
+    crate::security_io::write_secure_atomic(target, data)
+        .map_err(|e| format!("failed to persist {label}: {e}"))
+}
+
+pub(crate) fn restore_or_cleanup_calibration_pair(
+    model_dir: &std::path::Path,
+    had_existing_bin: bool,
+    had_existing_manifest: bool,
+) {
+    let target_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+    let target_manifest = model_dir.join("manifest.json");
+    if had_existing_bin {
+        let prev_bin = append_prev_path(&target_bin);
+        if let Ok(prev_bytes) = read_bounded_file(&prev_bin, MAX_CALIBRATION_ARTIFACT_BYTES, ".prev artifact") {
+            let _ = crate::security_io::write_secure_atomic(&target_bin, &prev_bytes);
+        }
+    } else {
+        let _ = std::fs::remove_file(&target_bin);
+    }
+    if had_existing_manifest {
+        let prev_manifest = append_prev_path(&target_manifest);
+        if let Ok(prev_bytes) = read_bounded_file(&prev_manifest, MAX_CALIBRATION_ARTIFACT_BYTES, ".prev manifest") {
+            let _ = crate::security_io::write_secure_atomic(&target_manifest, &prev_bytes);
+        }
+    } else {
+        let _ = std::fs::remove_file(&target_manifest);
+    }
+}
+
+fn restore_live_snapshot(
+    model_dir: &std::path::Path,
+    live_bin: Option<&[u8]>,
+    live_manifest: Option<&[u8]>,
+) {
+    let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
+    let model_manifest = model_dir.join("manifest.json");
+    match live_bin {
+        Some(bytes) => {
+            let _ = crate::security_io::write_secure_atomic(&model_bin, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&model_bin);
+        }
+    }
+    match live_manifest {
+        Some(bytes) => {
+            let _ = crate::security_io::write_secure_atomic(&model_manifest, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&model_manifest);
+        }
+    }
+}
+
 pub(crate) fn validate_and_read_calibration_artifact(
     artifact_path: &str,
     manifest_json: &str,
@@ -1145,19 +1235,10 @@ pub(crate) fn validate_and_read_calibration_artifact(
     }
     let canonical = std::fs::canonicalize(&src)
         .map_err(|e| format!("failed to resolve artifact path: {e}"))?;
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|e| format!("failed to stat artifact: {e}"))?;
-    if !meta.is_file() {
-        return Err("artifact_path must reference a regular file (Fail-Closed)".into());
+    if canonical.extension().and_then(|s| s.to_str()) != Some("armtpp") {
+        return Err("canonical artifact_path must have .armtpp extension (Fail-Closed)".into());
     }
-    if meta.len() > MAX_CALIBRATION_ARTIFACT_BYTES {
-        return Err("artifact exceeds 16 MiB safety limit (Fail-Closed)".into());
-    }
-    let bytes = std::fs::read(&canonical)
-        .map_err(|e| format!("failed to read artifact: {e}"))?;
-    if (bytes.len() as u64) > MAX_CALIBRATION_ARTIFACT_BYTES {
-        return Err("artifact exceeds 16 MiB safety limit (Fail-Closed)".into());
-    }
+    let bytes = read_bounded_file(&canonical, MAX_CALIBRATION_ARTIFACT_BYTES, "artifact")?;
     let manifest: crate::motor_onnx::NeuralPolicyManifest =
         serde_json::from_str(manifest_json)
             .map_err(|e| format!("invalid neural policy manifest JSON: {e}"))?;
@@ -1180,41 +1261,51 @@ pub(crate) fn persist_calibration_pair_atomic(
     model_dir: &std::path::Path,
     bytes: &[u8],
     manifest_json: &str,
-) -> Result<(), String> {
+) -> Result<(bool, bool), String> {
     let target_bin = model_dir.join("mtpp_v3_fp32.armtpp");
     let target_manifest = model_dir.join("manifest.json");
     let had_existing_bin = target_bin.exists();
-    crate::self_calibrate::atomic_write_with_rollback(&target_bin, bytes)
-        .map_err(|e| format!("failed to persist artifact: {e}"))?;
-    if let Err(e) =
-        crate::self_calibrate::atomic_write_with_rollback(&target_manifest, manifest_json.as_bytes())
-    {
+    let had_existing_manifest = target_manifest.exists();
+    write_secure_with_prev(&target_bin, bytes, "artifact")?;
+    if let Err(e) = write_secure_with_prev(&target_manifest, manifest_json.as_bytes(), "manifest") {
         if had_existing_bin {
-            let _ = crate::self_calibrate::rollback_from_prev(&target_bin);
+            let prev_bin = append_prev_path(&target_bin);
+            if let Ok(prev_bytes) = read_bounded_file(&prev_bin, MAX_CALIBRATION_ARTIFACT_BYTES, ".prev artifact") {
+                let _ = crate::security_io::write_secure_atomic(&target_bin, &prev_bytes);
+            }
         } else {
             let _ = std::fs::remove_file(&target_bin);
         }
-        return Err(format!("failed to persist manifest: {e}"));
+        return Err(e);
     }
-    Ok(())
+    Ok((had_existing_bin, had_existing_manifest))
 }
 
-pub(crate) fn rollback_calibration_pair_fail_closed(
+pub(crate) fn rollback_calibration_pair_with_snapshot(
     model_dir: &std::path::Path,
-) -> Result<(Vec<u8>, crate::motor_onnx::NeuralPolicyManifest), String> {
+) -> Result<
+    (
+        Vec<u8>,
+        crate::motor_onnx::NeuralPolicyManifest,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    ),
+    String,
+> {
     let model_bin = model_dir.join("mtpp_v3_fp32.armtpp");
     let model_manifest = model_dir.join("manifest.json");
-    let prev_bin = model_bin.with_extension("armtpp.prev");
-    let prev_manifest = model_manifest.with_extension("json.prev");
+    let prev_bin = append_prev_path(&model_bin);
+    let prev_manifest = append_prev_path(&model_manifest);
 
     if !prev_bin.exists() || !prev_manifest.exists() {
         return Err("no previous calibration backup (.prev) available to restore".into());
     }
 
-    let bytes = std::fs::read(&prev_bin)
-        .map_err(|e| format!("failed to read .prev artifact: {e}"))?;
-    let m_str = std::fs::read_to_string(&prev_manifest)
-        .map_err(|e| format!("failed to read .prev manifest: {e}"))?;
+    let bytes = read_bounded_file(&prev_bin, MAX_CALIBRATION_ARTIFACT_BYTES, ".prev artifact")?;
+    let m_bytes =
+        read_bounded_file(&prev_manifest, MAX_CALIBRATION_ARTIFACT_BYTES, ".prev manifest")?;
+    let m_str = String::from_utf8(m_bytes.clone())
+        .map_err(|e| format!(".prev manifest UTF-8 invalid: {e}"))?;
     let manifest: crate::motor_onnx::NeuralPolicyManifest = serde_json::from_str(&m_str)
         .map_err(|e| format!(".prev manifest JSON invalid: {e}"))?;
 
@@ -1226,13 +1317,30 @@ pub(crate) fn rollback_calibration_pair_fail_closed(
     crate::motor_onnx::GruMixLogNormWeights::from_bytes(&bytes)
         .map_err(|e| format!(".prev artifact weights invalid (Fail-Closed): {e}"))?;
 
-    let rolled_bin = crate::self_calibrate::rollback_from_prev(&model_bin)
+    let live_bin = read_bounded_file(&model_bin, MAX_CALIBRATION_ARTIFACT_BYTES, "live artifact").ok();
+    let live_manifest =
+        read_bounded_file(&model_manifest, MAX_CALIBRATION_ARTIFACT_BYTES, "live manifest").ok();
+
+    crate::security_io::write_secure_atomic(&model_bin, &bytes)
         .map_err(|e| format!("failed to roll back artifact binary: {e}"))?;
-    let rolled_manifest = crate::self_calibrate::rollback_from_prev(&model_manifest)
-        .map_err(|e| format!("failed to roll back manifest: {e}"))?;
-    if !rolled_bin || !rolled_manifest {
-        return Err("no previous calibration backup (.prev) available to restore".into());
+    if let Err(e) = crate::security_io::write_secure_atomic(&model_manifest, &m_bytes) {
+        match live_bin.as_deref() {
+            Some(prev_live) => {
+                let _ = crate::security_io::write_secure_atomic(&model_bin, prev_live);
+            }
+            None => {
+                let _ = std::fs::remove_file(&model_bin);
+            }
+        }
+        return Err(format!("failed to roll back manifest: {e}"));
     }
+    Ok((bytes, manifest, live_bin, live_manifest))
+}
+
+pub(crate) fn rollback_calibration_pair_fail_closed(
+    model_dir: &std::path::Path,
+) -> Result<(Vec<u8>, crate::motor_onnx::NeuralPolicyManifest), String> {
+    let (bytes, manifest, _, _) = rollback_calibration_pair_with_snapshot(model_dir)?;
     Ok((bytes, manifest))
 }
 
@@ -1285,6 +1393,73 @@ mod v34_hardening_tests {
         f.set_len(MAX_CALIBRATION_ARTIFACT_BYTES + 1).unwrap();
         let err = validate_and_read_calibration_artifact(big.to_str().unwrap(), "{}").unwrap_err();
         assert!(err.contains("16 MiB"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_sha256_accepted_by_validator_and_motor_engine() {
+        let dir = std::env::temp_dir().join(format!("wirg_upper_sha_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let blob = make_valid_armt_blob(0.01);
+        let upper_sha = crate::self_calibrate::sha256_hex(&blob).to_ascii_uppercase();
+        let man_json = make_manifest_json(&upper_sha);
+        let src = dir.join("upper.armtpp");
+        std::fs::write(&src, &blob).unwrap();
+
+        let (bytes, manifest) =
+            validate_and_read_calibration_artifact(src.to_str().unwrap(), &man_json).unwrap();
+        let mut engine = crate::motor::HumanMotorEngine::new(HabitCalibration::default(), 42);
+        engine.load_neural_artifact(&bytes, manifest).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_time_promotion_cleanup_removes_files_without_prev() {
+        let dir = std::env::temp_dir().join(format!("wirg_first_promo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let blob = make_valid_armt_blob(0.01);
+        let sha = crate::self_calibrate::sha256_hex(&blob);
+        let man = make_manifest_json(&sha);
+        let (had_bin, had_man) = persist_calibration_pair_atomic(&dir, &blob, &man).unwrap();
+        assert!(!had_bin && !had_man);
+        assert!(dir.join("mtpp_v3_fp32.armtpp").exists());
+        assert!(dir.join("manifest.json").exists());
+
+        restore_or_cleanup_calibration_pair(&dir, had_bin, had_man);
+        assert!(!dir.join("mtpp_v3_fp32.armtpp").exists());
+        assert!(!dir.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_partial_failure_compensates_binary_no_split_brain() {
+        let dir = std::env::temp_dir().join(format!("wirg_rb_split_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let v1_blob = make_valid_armt_blob(0.01);
+        let v1_sha = crate::self_calibrate::sha256_hex(&v1_blob);
+        let v1_man = make_manifest_json(&v1_sha);
+        persist_calibration_pair_atomic(&dir, &v1_blob, &v1_man).unwrap();
+
+        let v2_blob = make_valid_armt_blob(0.02);
+        let v2_sha = crate::self_calibrate::sha256_hex(&v2_blob);
+        let v2_man = make_manifest_json(&v2_sha);
+        persist_calibration_pair_atomic(&dir, &v2_blob, &v2_man).unwrap();
+
+        // Force step 2 (manifest rollback) to fail by replacing manifest.json with a directory
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        std::fs::create_dir(dir.join("manifest.json")).unwrap();
+
+        let err = rollback_calibration_pair_fail_closed(&dir).unwrap_err();
+        assert!(err.contains("failed to roll back manifest"));
+
+        // Verify model binary was compensated back to v2_blob (no split-brain)
+        assert_eq!(std::fs::read(dir.join("mtpp_v3_fp32.armtpp")).unwrap(), v2_blob);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
