@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    AbiError, AuditEvent, AuditGatePort, ClockPort, GateVerdict, InputAction, InputOutputPort,
+    AbiError, AuditEvent, AuditGatePort, ClockPort, GateVerdict, GlobalInputEvent, InputAction,
+    InputOutputPort,
     KeyCode, LlmError, LlmMappingPort, LlmMappingProposal, LlmMappingRequest, MonotonicMs,
     SecureStoragePort, StorageError, StorageKey, TargetKind, TargetWindowId, TargetWindowInfo,
 };
@@ -44,6 +45,7 @@ pub struct MockIoPort {
     focused_window: Option<TargetWindowId>,
     held_keys: BTreeSet<KeyCode>,
     dispatched: Vec<(TargetKind, InputAction)>,
+    pending_global_events: Vec<GlobalInputEvent>,
     emergency_releases: u64,
 }
 
@@ -68,6 +70,11 @@ impl MockIoPort {
     #[must_use]
     pub fn dispatched(&self) -> &[(TargetKind, InputAction)] {
         &self.dispatched
+    }
+
+    /// Queues a simulated global OS keyboard event for deterministic tests.
+    pub fn push_global_event(&mut self, event: GlobalInputEvent) {
+        self.pending_global_events.push(event);
     }
 
     /// Returns the number of times `emergency_release_all` was invoked.
@@ -106,6 +113,10 @@ impl InputOutputPort for MockIoPort {
         }
         self.dispatched.push((target.clone(), action));
         Ok(())
+    }
+
+    fn drain_global_events(&mut self) -> Result<Vec<GlobalInputEvent>, AbiError> {
+        Ok(std::mem::take(&mut self.pending_global_events))
     }
 
     fn emergency_release_all(&mut self) -> Result<(), AbiError> {

@@ -4,7 +4,8 @@ use wirg_abi::testing::{
     InMemorySecureStore, MockIoPort, RecordingAuditGate, StubLlmPort, VirtualClock,
 };
 use wirg_abi::{
-    AuthorityState, ClockPort, InputAction, KeyCode, LlmError, LlmMappingProposal, RuleMapping,
+    AuthorityState, ClockPort, GlobalInputEvent, InputAction, KeyCode, LlmError,
+    LlmMappingProposal, RuleMapping,
     TargetKind, TargetWindowId, TargetWindowInfo,
 };
 use wirg_core::authority::TAKEOVER_DEBOUNCE_MS;
@@ -154,4 +155,32 @@ fn llm_truncation_error_is_propagated_without_mutating_active_rules() {
         Err(LlmError::TruncatedOutput)
     );
     assert!(engine.active_rules().is_empty());
+}
+
+#[test]
+fn global_hook_events_drive_caps_lock_and_priority_pause_kill_switch() {
+    let mut engine = CoreEngine::new(
+        VirtualClock::new(0),
+        MockIoPort::default(),
+        StubLlmPort::new(Err(LlmError::Unauthorized)),
+        InMemorySecureStore::default(),
+        RecordingAuditGate::allow_all(),
+    );
+
+    // Global CAPS_LOCK arms Sandbox target inside tick().
+    engine
+        .io_mut()
+        .push_global_event(GlobalInputEvent::CapsLockPressed);
+    assert_eq!(engine.tick(), Ok(false));
+    assert_eq!(engine.state(), AuthorityState::Armed);
+
+    // Priority PAUSE kill-switch inside same drain immediately disarms.
+    engine
+        .io_mut()
+        .push_global_event(GlobalInputEvent::CapsLockPressed);
+    engine
+        .io_mut()
+        .push_global_event(GlobalInputEvent::PauseKillSwitchPressed);
+    assert_eq!(engine.tick(), Ok(false));
+    assert_eq!(engine.state(), AuthorityState::Disarmed);
 }

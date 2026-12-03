@@ -10,7 +10,8 @@ pub mod motor;
 pub mod rules;
 
 use wirg_abi::{
-    AbiError, AuditGatePort, AuthorityState, ClockPort, InputAction, InputOutputPort, LlmError,
+    AbiError, AuditGatePort, AuthorityState, ClockPort, GlobalInputEvent, InputAction,
+    InputOutputPort, LlmError,
     LlmMappingPort, LlmMappingProposal, LlmMappingRequest, MonotonicMs, SecureStoragePort,
     StorageError, StorageKey, TargetKind, MIN_LLM_MAX_TOKENS,
 };
@@ -223,6 +224,22 @@ where
     /// # Errors
     /// Returns [`AbiError`] if OS focus/dispatch fails.
     pub fn tick(&mut self) -> Result<bool, AbiError> {
+        let global_events = self.io.drain_global_events()?;
+        for event in global_events {
+            match event {
+                GlobalInputEvent::PauseKillSwitchPressed => {
+                    self.emergency_kill()?;
+                    return Ok(false);
+                }
+                GlobalInputEvent::CapsLockPressed => {
+                    let _ = self.toggle_caps_lock();
+                }
+                GlobalInputEvent::HumanPhysicalInput { .. } => {
+                    self.on_human_input()?;
+                }
+            }
+        }
+
         let now = self.clock.now_ms();
         self.fsm.advance_clock(now, &mut self.audit);
 

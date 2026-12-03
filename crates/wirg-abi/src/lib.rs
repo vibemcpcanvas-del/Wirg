@@ -109,6 +109,20 @@ impl KeyCode {
     }
 }
 
+/// Global OS keyboard event captured across windows (even while minimized to tray).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalInputEvent {
+    /// Global `CAPS_LOCK` toggle key pressed.
+    CapsLockPressed,
+    /// Global `PAUSE` emergency kill-switch pressed (highest priority).
+    PauseKillSwitchPressed,
+    /// Non-injected physical human keystroke detected.
+    HumanPhysicalInput {
+        /// Resolved logical key code, if available.
+        key: Option<KeyCode>,
+    },
+}
+
 /// Atomic input action dispatched through `InputOutputPort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
@@ -384,6 +398,12 @@ pub trait InputOutputPort {
     /// # Errors
     /// Must return [`AbiError::FocusLost`] if `target` is a `NativeWindow` and not focused.
     fn dispatch(&mut self, target: &TargetKind, action: InputAction) -> Result<(), AbiError>;
+
+    /// Drains pending global keyboard hook events (`CAPS_LOCK`, `PAUSE`, human input).
+    ///
+    /// # Errors
+    /// Returns [`AbiError::AdapterFailure`] if OS hook polling fails.
+    fn drain_global_events(&mut self) -> Result<Vec<GlobalInputEvent>, AbiError>;
 
     /// Unconditionally releases all held synthetic keys (kill-switch path).
     ///

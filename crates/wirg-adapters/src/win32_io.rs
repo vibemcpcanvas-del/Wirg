@@ -1,9 +1,32 @@
-//! OS Input/Output adapter isolating Win32 FFI and Korean IME `VK_PROCESSKEY` fallback.
+//! OS Input/Output adapter isolating Win32 FFI, global keyboard hook (`WH_KEYBOARD_LL`),
+//! and Korean IME `VK_PROCESSKEY` fallback.
 
-use wirg_abi::KeyCode;
+use wirg_abi::{GlobalInputEvent, KeyCode};
 
 /// Virtual-key code emitted by Windows IME when composing Hangul/CJK text.
 pub const VK_PROCESSKEY: u16 = 0xE5;
+
+/// Distinct `dwExtraInfo` tag stamped onto synthetic `SendInput` events to prevent self-echo.
+pub const WIRG_SYNTHETIC_EXTRA_INFO: usize = 0x5749_5247; // "WIRG"
+
+/// Classifies a low-level keyboard event into a canonical [`GlobalInputEvent`],
+/// ignoring injected synthetic events and resolving Korean IME `VK_PROCESSKEY` (`0xE5`).
+#[must_use]
+pub fn classify_low_level_key(
+    vk_code: u16,
+    mapped_from_scancode: Option<u16>,
+    is_injected: bool,
+) -> Option<GlobalInputEvent> {
+    if is_injected {
+        return None;
+    }
+    let resolved = resolve_vk_with_ime_fallback(vk_code, mapped_from_scancode);
+    match resolved.as_ref().map(KeyCode::as_str) {
+        Some("CAPS_LOCK") => Some(GlobalInputEvent::CapsLockPressed),
+        Some("PAUSE") => Some(GlobalInputEvent::PauseKillSwitchPressed),
+        _ => Some(GlobalInputEvent::HumanPhysicalInput { key: resolved }),
+    }
+}
 
 /// Resolves a raw virtual-key code into a canonical [`KeyCode`], falling back to a
 /// scan-code-translated virtual key when Windows IME masks the key as `VK_PROCESSKEY` (`0xE5`).
@@ -77,35 +100,118 @@ mod platform {
 
     use std::collections::BTreeSet;
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::{self, JoinHandle};
 
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
         MAPVK_VSC_TO_VK_EX,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+        CallNextHookEx, DispatchMessageW, EnumWindows, GetForegroundWindow, GetMessageW,
+        GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, PostThreadMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
     };
     use wirg_abi::{
-        AbiError, InputAction, InputOutputPort, KeyCode, TargetKind, TargetWindowId,
-        TargetWindowInfo,
+        AbiError, GlobalInputEvent, InputAction, InputOutputPort, KeyCode, TargetKind,
+        TargetWindowId, TargetWindowInfo,
     };
 
-    use super::key_code_to_vk;
+    use super::{classify_low_level_key, key_code_to_vk, WIRG_SYNTHETIC_EXTRA_INFO};
 
-    /// Production Windows `InputOutputPort` backed by Win32 `EnumWindows` / `SendInput`.
-    #[derive(Debug, Default)]
+    static HOOK_EVENTS: OnceLock<Mutex<Vec<GlobalInputEvent>>> = OnceLock::new();
+
+    fn hook_queue() -> &'static Mutex<Vec<GlobalInputEvent>> {
+        HOOK_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    unsafe extern "system" fn low_level_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let vk = u16::try_from(kb.vkCode).unwrap_or(0);
+            let is_injected =
+                (kb.flags & LLKHF_INJECTED) != 0 || kb.dwExtraInfo == WIRG_SYNTHETIC_EXTRA_INFO;
+            let mapped = Win32IoAdapter::map_scancode_to_vk(kb.scanCode);
+            if let Some(ev) = classify_low_level_key(vk, mapped, is_injected) {
+                if let Ok(mut queue) = hook_queue().lock() {
+                    queue.push(ev);
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    /// Production Windows `InputOutputPort` backed by Win32 `EnumWindows`, `SendInput`,
+    /// and a dedicated `WH_KEYBOARD_LL` global hook thread.
+    #[derive(Debug)]
     pub struct Win32IoAdapter {
         held_keys: BTreeSet<KeyCode>,
+        hook_thread_id: Arc<AtomicU32>,
+        hook_thread: Option<JoinHandle<()>>,
+    }
+
+    impl Default for Win32IoAdapter {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Win32IoAdapter {
+        fn drop(&mut self) {
+            let tid = self.hook_thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                }
+            }
+            if let Some(handle) = self.hook_thread.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     impl Win32IoAdapter {
-        /// Creates a new Windows I/O adapter.
+        /// Creates a new Windows I/O adapter and spawns its global keyboard hook thread.
         #[must_use]
-        pub const fn new() -> Self {
+        pub fn new() -> Self {
+            let hook_thread_id = Arc::new(AtomicU32::new(0));
+            let tid_ref = Arc::clone(&hook_thread_id);
+
+            let handle = thread::spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                tid_ref.store(tid, Ordering::Release);
+
+                let hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(low_level_keyboard_proc),
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if hook.is_null() {
+                    return;
+                }
+
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            });
+
             Self {
                 held_keys: BTreeSet::new(),
+                hook_thread_id,
+                hook_thread: Some(handle),
             }
         }
 
@@ -126,7 +232,7 @@ mod platform {
                         wScan: 0,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: WIRG_SYNTHETIC_EXTRA_INFO,
                     },
                 },
             };
@@ -219,6 +325,13 @@ mod platform {
             }
         }
 
+        fn drain_global_events(&mut self) -> Result<Vec<GlobalInputEvent>, AbiError> {
+            let mut queue = hook_queue()
+                .lock()
+                .map_err(|_| AbiError::AdapterFailure("hook queue lock poisoned".to_string()))?;
+            Ok(std::mem::take(&mut *queue))
+        }
+
         fn emergency_release_all(&mut self) -> Result<(), AbiError> {
             let keys: Vec<KeyCode> = self.held_keys.iter().cloned().collect();
             self.held_keys.clear();
@@ -234,7 +347,9 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use wirg_abi::{AbiError, InputAction, InputOutputPort, TargetKind, TargetWindowInfo};
+    use wirg_abi::{
+        AbiError, GlobalInputEvent, InputAction, InputOutputPort, TargetKind, TargetWindowInfo,
+    };
 
     /// Non-Windows fallback adapter supporting `VirtualSandbox` only (Fail-Closed for native).
     #[derive(Debug, Default)]
@@ -264,6 +379,10 @@ mod platform {
                     "native Win32 I/O is only supported on Windows".to_string(),
                 )),
             }
+        }
+
+        fn drain_global_events(&mut self) -> Result<Vec<GlobalInputEvent>, AbiError> {
+            Ok(Vec::new())
         }
 
         fn emergency_release_all(&mut self) -> Result<(), AbiError> {

@@ -10,7 +10,8 @@ use wirg_abi::{
 use wirg_adapters::llm::parse_chat_completion_json;
 use wirg_adapters::storage::AtomicFileSecureStore;
 use wirg_adapters::win32_io::{
-    key_code_to_vk, resolve_vk_with_ime_fallback, Win32IoAdapter, VK_PROCESSKEY,
+    classify_low_level_key, key_code_to_vk, resolve_vk_with_ime_fallback, Win32IoAdapter,
+    VK_PROCESSKEY,
 };
 use wirg_adapters::{LocalAuditGateAdapter, SystemClockAdapter};
 use wirg_core::CoreEngine;
@@ -122,4 +123,25 @@ fn production_adapters_wire_cleanly_into_core_engine_on_sandbox_target() {
     assert_eq!(engine.emergency_kill(), Ok(()));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn low_level_hook_classifier_filters_injected_echo_and_routes_hotkeys() {
+    // Synthetic SendInput echoes must be ignored so the bot never self-triggers human takeover.
+    assert_eq!(classify_low_level_key(0x51, Some(0x51), true), None);
+
+    assert_eq!(
+        classify_low_level_key(0x14, None, false),
+        Some(wirg_abi::GlobalInputEvent::CapsLockPressed)
+    );
+    assert_eq!(
+        classify_low_level_key(0x13, None, false),
+        Some(wirg_abi::GlobalInputEvent::PauseKillSwitchPressed)
+    );
+    assert_eq!(
+        classify_low_level_key(VK_PROCESSKEY, Some(0x51), false),
+        Some(wirg_abi::GlobalInputEvent::HumanPhysicalInput {
+            key: Some(KeyCode::new("Q").unwrap_or_else(|e| panic!("{e}"))),
+        })
+    );
 }
