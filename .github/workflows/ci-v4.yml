@@ -28,3 +28,17 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --locked
+
+  windows-ffi-gate:
+    name: Windows Win32 FFI Clippy & Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Clippy on Windows (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests on Windows
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --locked

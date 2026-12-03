@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/wirg-abi",
     "crates/wirg-core",
+    "crates/wirg-adapters",
 ]
 
 [workspace.package]
