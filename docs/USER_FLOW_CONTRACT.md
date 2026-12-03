@@ -1,4 +1,4 @@
-# Adaptive Runner v3.4 사용자 흐름 계약서 (User Flow Contract)
+# Wirg v4.0 (Adaptive Runner) 사용자 흐름 계약서 (User Flow Contract)
 
 이 문서는 **사용자의 시선**에서 앱을 켜서 목표를 달성하기까지 밟는 유일한 공식 조작 순서를 정의합니다.
 *(평소 습관 수집, `.arlog` 아카이브, `Auto-Calibrate` / `Rollback` 흐름은 제거되었으며, 내장 생체역학 휴머니스틱 엔진과 실시간 `Monitor Graph`만 사용합니다.)*

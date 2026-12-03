@@ -1,4 +1,4 @@
-# Adaptive Runner v3.4 상태 전이 계약서 (State Transition / FSM Contract)
+# Wirg v4.0 (Adaptive Runner) 상태 전이 계약서 (State Transition / FSM Contract)
 
 이 문서는 **기계(시스템)의 시선**에서 사용자 조작과 예외 상황이 들어올 때 시스템 상태가 어떻게 전이되고 차단(Fail-Closed)되어야 하는지를 정의합니다.
 

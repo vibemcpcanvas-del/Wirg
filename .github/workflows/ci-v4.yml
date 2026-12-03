@@ -1,0 +1,30 @@
+name: Wirg v4.0 Pure Rust CI
+
+on:
+  push:
+    branches: ["main", "v4.0-cleanroom"]
+    paths-ignore:
+      - "README.md"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-quality-gate:
+    name: Format, Clippy (-D warnings) & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit & contract tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --locked
