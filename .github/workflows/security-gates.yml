@@ -44,7 +44,7 @@ jobs:
 
   openssf-scorecard:
     name: OpenSSF Scorecard
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
       security-events: write

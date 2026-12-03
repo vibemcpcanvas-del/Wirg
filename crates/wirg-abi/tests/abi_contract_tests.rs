@@ -43,7 +43,10 @@ fn io_port_blocks_native_dispatch_when_unfocused_and_releases_on_emergency() {
 
     // Focused native window accepts dispatch and tracks held keys.
     io.set_focused_window(Some(win_id));
-    assert_eq!(io.dispatch(&target, InputAction::KeyDown(key_a.clone())), Ok(()));
+    assert_eq!(
+        io.dispatch(&target, InputAction::KeyDown(key_a.clone())),
+        Ok(())
+    );
     assert!(io.held_keys().contains(&key_a));
 
     // Emergency kill-switch clears all held keys unconditionally.
@@ -57,8 +60,8 @@ fn llm_request_enforces_4096_token_floor_and_handles_truncation() {
     let too_small = LlmMappingRequest::new("map Q to W", MIN_LLM_MAX_TOKENS - 1);
     assert!(matches!(too_small, Err(LlmError::InvalidRequest(_))));
 
-    let valid = LlmMappingRequest::new("map Q to W", MIN_LLM_MAX_TOKENS)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let valid =
+        LlmMappingRequest::new("map Q to W", MIN_LLM_MAX_TOKENS).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(valid.max_tokens(), 4096);
 
     let truncated_port = StubLlmPort::new(Err(LlmError::TruncatedOutput));

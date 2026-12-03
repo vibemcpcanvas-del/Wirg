@@ -150,7 +150,8 @@ impl SecureStoragePort for InMemorySecureStore {
     }
 
     fn write_bytes_atomic(&mut self, key: &StorageKey, bytes: &[u8]) -> Result<(), StorageError> {
-        self.entries.insert(key.as_str().to_string(), bytes.to_vec());
+        self.entries
+            .insert(key.as_str().to_string(), bytes.to_vec());
         Ok(())
     }
 

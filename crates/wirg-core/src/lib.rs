@@ -142,21 +142,14 @@ mod tests {
     use wirg_abi::testing::{
         InMemorySecureStore, MockIoPort, RecordingAuditGate, StubLlmPort, VirtualClock,
     };
-    use wirg_abi::{
-        AbiError, AuthorityState, LlmMappingProposal, TargetKind, TargetWindowId,
-    };
+    use wirg_abi::{AbiError, AuthorityState, LlmMappingProposal, TargetKind, TargetWindowId};
 
     use super::CoreEngine;
 
     fn build_engine(
         audit: RecordingAuditGate,
-    ) -> CoreEngine<
-        VirtualClock,
-        MockIoPort,
-        StubLlmPort,
-        InMemorySecureStore,
-        RecordingAuditGate,
-    > {
+    ) -> CoreEngine<VirtualClock, MockIoPort, StubLlmPort, InMemorySecureStore, RecordingAuditGate>
+    {
         CoreEngine::new(
             VirtualClock::new(0),
             MockIoPort::default(),
