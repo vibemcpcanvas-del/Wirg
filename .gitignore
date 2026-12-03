@@ -1,24 +1,14 @@
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.adaptive-runner/
-.env
-.env.*
-*.log
-*.pth
-*.pt
-*.onnx
-.subagents/
-/build/
-/dist/
-desktop/node_modules/
-desktop/dist/
-desktop/src-tauri/target/
-desktop/src-tauri/gen/
-tmp/
-.system_generated/
-*.pyc
+# Rust
 /target/
+**/target/
+
+# Node / Frontend
+node_modules/
+dist/
+*.tsbuildinfo
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
