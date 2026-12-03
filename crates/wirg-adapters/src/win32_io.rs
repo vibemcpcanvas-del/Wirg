@@ -101,6 +101,14 @@ mod platform {
     }
 
     impl Win32IoAdapter {
+        /// Creates a new Windows I/O adapter.
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                held_keys: BTreeSet::new(),
+            }
+        }
+
         /// Translates a hardware scan code via Win32 `MapVirtualKeyW(MAPVK_VSC_TO_VK_EX)`.
         #[must_use]
         pub fn map_scancode_to_vk(scan_code: u32) -> Option<u16> {
@@ -231,6 +239,14 @@ mod platform {
     /// Non-Windows fallback adapter supporting `VirtualSandbox` only (Fail-Closed for native).
     #[derive(Debug, Default)]
     pub struct Win32IoAdapter;
+
+    impl Win32IoAdapter {
+        /// Creates a non-Windows sandbox-only I/O adapter.
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+    }
 
     impl InputOutputPort for Win32IoAdapter {
         fn list_windows(&self) -> Result<Vec<TargetWindowInfo>, AbiError> {

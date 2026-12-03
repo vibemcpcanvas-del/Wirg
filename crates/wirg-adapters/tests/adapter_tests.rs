@@ -100,7 +100,7 @@ fn production_adapters_wire_cleanly_into_core_engine_on_sandbox_target() {
 
     let clock = SystemClockAdapter::new();
     let _t0 = clock.now_ms();
-    let io = Win32IoAdapter::default();
+    let io = Win32IoAdapter::new();
     assert!(io
         .is_target_focused(&TargetKind::VirtualSandbox)
         .unwrap_or(false));
