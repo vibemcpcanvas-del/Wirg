@@ -11,3 +11,6 @@ workspace = true
 
 [dependencies]
 wirg-abi = { path = "../wirg-abi" }
+
+[dev-dependencies]
+proptest = "1"
