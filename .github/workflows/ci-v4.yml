@@ -42,3 +42,23 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --locked
+
+  desktop-windows-build:
+    name: Desktop Tauri v2 Frontend & Windows Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install frontend dependencies & build UI
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Desktop Rust Clippy (deny warnings)
+        working-directory: desktop/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build Windows Release Binary
+        working-directory: desktop/src-tauri
+        run: cargo build --release

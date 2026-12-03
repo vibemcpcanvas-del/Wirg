@@ -5,6 +5,9 @@ members = [
     "crates/wirg-core",
     "crates/wirg-adapters",
 ]
+exclude = [
+    "desktop/src-tauri",
+]
 
 [workspace.package]
 version = "4.0.0-alpha.0"
