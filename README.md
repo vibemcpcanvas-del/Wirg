@@ -92,6 +92,7 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-03 | `81ad9c8` | `ci(security)` | adopt OpenSSF Scorecard, Rust Clippy & RustSec CVE gates and prune legacy audit artifacts |
 | 2026-12-02 | `0d507b4` | `test(collection,hygiene)` | remove test theater and harden Collection provenance tests |
 | 2026-12-02 | `f208322` | `fix(security,atomic)` | resolve v3.4.0 release-gate red-team audit findings |
 | 2026-12-02 | `e9b58f9` | `feat(v3.4.0)` | hybrid hardening + core/contract parity integration |
@@ -116,5 +117,4 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 | 2026-11-30 | `1765cab` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
 | 2026-11-30 | `95e4c60` | `chore(vm)` | add SESSION_HANDOFF.md and reproducible Linux VM bootstrap script |
 | 2026-11-30 | `cb0ed9f` | `feat(v3.4.0)` | complete Phase 13-25 motor v3, Hub v3.3, and Red-Team v3.4 hardening |
-| 2026-11-29 | `337b21f` | `fix(v2.4.1)` | fix RawMouse FFI padding, Raw Input debounce reset, HID chord mask/click/watchdog |
 <!-- AUTO-LOG:END -->
