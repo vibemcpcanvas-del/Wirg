@@ -101,7 +101,9 @@ fn production_adapters_wire_cleanly_into_core_engine_on_sandbox_target() {
     let clock = SystemClockAdapter::new();
     let _t0 = clock.now_ms();
     let io = Win32IoAdapter::default();
-    assert!(io.is_target_focused(&TargetKind::VirtualSandbox).unwrap_or(false));
+    assert!(io
+        .is_target_focused(&TargetKind::VirtualSandbox)
+        .unwrap_or(false));
 
     let store = AtomicFileSecureStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
     let mut audit = LocalAuditGateAdapter::new(32);

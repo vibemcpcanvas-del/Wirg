@@ -1,6 +1,6 @@
 //! OS Input/Output adapter isolating Win32 FFI and Korean IME `VK_PROCESSKEY` fallback.
 
-use wirg_abi::{AbiError, InputAction, InputOutputPort, KeyCode, TargetKind, TargetWindowInfo};
+use wirg_abi::KeyCode;
 
 /// Virtual-key code emitted by Windows IME when composing Hangul/CJK text.
 pub const VK_PROCESSKEY: u16 = 0xE5;
@@ -78,7 +78,8 @@ mod platform {
     use std::collections::BTreeSet;
     use std::mem::size_of;
 
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
         MAPVK_VSC_TO_VK_EX,
@@ -225,7 +226,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{AbiError, InputAction, InputOutputPort, TargetKind, TargetWindowInfo};
+    use wirg_abi::{AbiError, InputAction, InputOutputPort, TargetKind, TargetWindowInfo};
 
     /// Non-Windows fallback adapter supporting `VirtualSandbox` only (Fail-Closed for native).
     #[derive(Debug, Default)]
