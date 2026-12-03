@@ -177,7 +177,9 @@ export function HubControlStrip({
         )}
         <span className="text-zinc-400">
           Barrier: <strong className="text-zinc-200">{gateLabel}</strong> · Human:{" "}
-          <strong className="text-emerald-300">{collector?.keyboard_samples ?? 0}</strong> ·
+          <strong className="text-emerald-300">
+            KB {collector?.keyboard_samples ?? 0} / M {collector?.mouse_samples ?? 0}
+          </strong>{" "}·
           Blocked Synthetic: <strong className="text-zinc-300">{rejectedTotal}</strong>
           {health && (
             <>

@@ -221,6 +221,8 @@ struct ProfilerInner {
     state: ProfilerCollectionState,
     key_samples: VecDeque<KeystrokeSample>,
     mouse_samples: VecDeque<MouseTrajectorySample>,
+    total_keyboard_samples: usize,
+    total_mouse_samples: usize,
     since_last_fit: usize,
     consecutive_stable_fits: u8,
     last_fit_mean_dwell: Option<f64>,
@@ -294,6 +296,8 @@ impl HabitProfilerService {
                 state: initial_state,
                 key_samples: VecDeque::with_capacity(MAX_STORED_KEY_SAMPLES),
                 mouse_samples: VecDeque::with_capacity(MAX_STORED_MOUSE_SAMPLES),
+                total_keyboard_samples: loaded_profile.keyboard.sample_count,
+                total_mouse_samples: loaded_profile.mouse.sample_count,
                 since_last_fit: 0,
                 consecutive_stable_fits: 0,
                 last_fit_mean_dwell: loaded_profile.keyboard.custom.then_some(loaded_profile.keyboard.mean_dwell_ms),
@@ -355,6 +359,8 @@ impl HabitProfilerService {
             guard.mouse_samples.clear();
             guard.profile.keyboard.sample_count = 0;
             guard.profile.mouse.sample_count = 0;
+            guard.total_keyboard_samples = 0;
+            guard.total_mouse_samples = 0;
             guard.since_last_fit = 0;
             guard.consecutive_stable_fits = 0;
             guard.last_fit_mean_dwell = None;
@@ -381,6 +387,7 @@ impl HabitProfilerService {
             guard.key_samples.pop_front();
         }
         guard.key_samples.push_back(sample.clone());
+        guard.total_keyboard_samples = guard.total_keyboard_samples.saturating_add(1);
         guard.since_last_fit += 1;
 
         let _ = self.logger.append(
@@ -405,6 +412,7 @@ impl HabitProfilerService {
             guard.mouse_samples.pop_front();
         }
         guard.mouse_samples.push_back(sample.clone());
+        guard.total_mouse_samples = guard.total_mouse_samples.saturating_add(1);
         guard.since_last_fit += 1;
 
         let _ = self.logger.append(
@@ -436,7 +444,10 @@ impl HabitProfilerService {
                     .or_insert(time_ms);
                 return None;
             }
-            let down_ms = guard.global_key_downs.remove(key_name)?;
+            let down_ms = guard
+                .global_key_downs
+                .remove(key_name)
+                .or_else(|| guard.global_key_downs.remove("VK_E5"))?;
             let dwell = f64::from(time_ms.wrapping_sub(down_ms)).clamp(15.0, 1200.0);
             let flight = guard
                 .global_last_key_up_ms
@@ -581,12 +592,9 @@ impl HabitProfilerService {
         if guard.cadence_series.len() >= MAX_CADENCE_POINTS {
             guard.cadence_series.pop_front();
         }
-        guard.cadence_series.push_back(point.clone());
-
-        let _ = self.logger.append(
-            ArlogStream::CadenceMetric,
-            serde_json::to_value(&point).unwrap_or(serde_json::Value::Null),
-        );
+        // Keep live Monitor Graph series in memory only; never append synthetic Runner outputs
+        // into the human habit `.arlog` archive (0% self-contamination contract).
+        guard.cadence_series.push_back(point);
     }
 
     pub fn cadence_series(&self, limit: usize) -> CadenceSeriesSnapshot {
@@ -604,8 +612,8 @@ impl HabitProfilerService {
     pub fn status(&self) -> HabitProfilerStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let log_stats = self.logger.stats();
-        let kb_count = guard.key_samples.len().max(guard.profile.keyboard.sample_count);
-        let ms_count = guard.mouse_samples.len().max(guard.profile.mouse.sample_count);
+        let kb_count = guard.total_keyboard_samples.max(guard.key_samples.len());
+        let ms_count = guard.total_mouse_samples.max(guard.mouse_samples.len());
         let progress = if guard.state == ProfilerCollectionState::AutoPausedConverged {
             1.0
         } else {
@@ -1121,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn passive_cadence_observer_records_series_and_persists_arlog() {
+    fn passive_cadence_observer_keeps_series_in_memory_without_polluting_arlog() {
         let dir = TempDir::new().unwrap();
         let svc = HabitProfilerService::initialize(dir.path());
         for i in 0..12 {
@@ -1130,7 +1138,37 @@ mod tests {
         let series = svc.cadence_series(20);
         assert_eq!(series.points.len(), 12);
         assert_eq!(series.thresholds.robotic_risk_max, 0.70);
-        assert!(series.log_stats.record_count >= 12);
+        assert_eq!(series.log_stats.record_count, 0);
+    }
+
+    #[test]
+    fn sample_counters_increment_immediately_above_loaded_baseline() {
+        let dir = TempDir::new().unwrap();
+        let svc = HabitProfilerService::initialize(dir.path());
+        {
+            let mut guard = svc.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.profile.mouse.sample_count = 40;
+            guard.total_mouse_samples = 40;
+        }
+        assert_eq!(svc.status().mouse_samples, 40);
+        svc.ingest_mouse_sample(MouseTrajectorySample {
+            distance_px: 150.0,
+            target_width_px: 36.0,
+            duration_ms: 180.0,
+            curvature_ratio: 1.05,
+            overshoot_ratio: 0.02,
+            click_dwell_ms: 65.0,
+        });
+        assert_eq!(svc.status().mouse_samples, 41);
+    }
+
+    #[test]
+    fn korean_ime_vk_processkey_fallback_records_keystroke() {
+        let dir = TempDir::new().unwrap();
+        let svc = HabitProfilerService::initialize(dir.path());
+        svc.on_global_key_event("VK_E5", true, 1000);
+        svc.on_global_key_event("d", false, 1075);
+        assert_eq!(svc.status().keyboard_samples, 1);
     }
 
     #[test]

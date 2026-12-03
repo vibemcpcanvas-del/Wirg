@@ -1178,6 +1178,14 @@ pub mod win32_native {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if code >= 0 && l_param != 0 {
                 let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
+                const VK_PROCESSKEY: u32 = 0xE5;
+                const MAPVK_VSC_TO_VK_EX: u32 = 3;
+                let effective_vk = if kb.vk_code == VK_PROCESSKEY && kb.scan_code != 0 {
+                    let mapped = MapVirtualKeyW(kb.scan_code, MAPVK_VSC_TO_VK_EX);
+                    if mapped != 0 { mapped } else { kb.vk_code }
+                } else {
+                    kb.vk_code
+                };
                 let is_runner_event = kb.dw_extra_info == RUNNER_MAGIC_EXTRA_INFO;
                 let is_hardware_human = !is_runner_event && (kb.flags & LLKHF_INJECTED) == 0;
                 let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
@@ -1212,7 +1220,7 @@ pub mod win32_native {
                         if let Ok(guard) = HOOK_SIGNAL_TX.lock() {
                             if let Some(tx) = guard.as_ref() {
                                 let _ = tx.send(HookSignal::HumanKeyHabit {
-                                    vk_code: kb.vk_code,
+                                    vk_code: effective_vk,
                                     pressed: true,
                                     time_ms: kb.time,
                                 });
@@ -1223,7 +1231,7 @@ pub mod win32_native {
                     if let Ok(guard) = HOOK_SIGNAL_TX.lock() {
                         if let Some(tx) = guard.as_ref() {
                             let _ = tx.send(HookSignal::HumanKeyHabit {
-                                vk_code: kb.vk_code,
+                                vk_code: effective_vk,
                                 pressed: false,
                                 time_ms: kb.time,
                             });

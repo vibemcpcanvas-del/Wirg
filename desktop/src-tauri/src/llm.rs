@@ -735,12 +735,12 @@ pub fn propose_rules_with_context(
     let body = serde_json::json!({
         "model": selected_model,
         "temperature": 0.1,
-        "max_tokens": 1400,
+        "max_tokens": 4096,
         "messages": messages,
     });
 
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| AssistantError::Http(e.to_string()))?;
 
@@ -760,11 +760,21 @@ pub fn propose_rules_with_context(
     let json: serde_json::Value = resp
         .json()
         .map_err(|e| AssistantError::Parse(e.to_string()))?;
+    let finish_reason = json["choices"][0]["finish_reason"].as_str().unwrap_or("");
     let content = json["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| AssistantError::Parse("missing choices[0].message.content".into()))?;
 
-    parse_and_validate_response_with_model(content, active_keymap, true, selected_model)
+    parse_and_validate_response_with_model(content, active_keymap, true, selected_model).map_err(|err| {
+        if finish_reason == "length" {
+            AssistantError::Parse(
+                "AI 응답이 최대 길이에서 잘려 JSON이 완성되지 않았습니다. 규칙을 2~3단계로 나누어 요청해 주세요."
+                    .into(),
+            )
+        } else {
+            err
+        }
+    })
 }
 
 fn extract_number_before(text: &str, marker: &str) -> Option<f64> {
