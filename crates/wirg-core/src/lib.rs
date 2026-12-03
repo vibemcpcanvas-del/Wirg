@@ -128,9 +128,7 @@ where
     /// Returns [`AbiError::InvalidInput`] if called while not `Disarmed`.
     pub fn select_target(&mut self, target: TargetKind) -> Result<(), AbiError> {
         if self.fsm.state() != AuthorityState::Disarmed {
-            return Err(AbiError::InvalidInput(
-                "먼저 Pause해 주세요".to_string(),
-            ));
+            return Err(AbiError::InvalidInput("먼저 Pause해 주세요".to_string()));
         }
         self.target = target;
         self.native_confirmed = false;
@@ -180,8 +178,13 @@ where
     /// Returns [`AbiError::TargetUnconfirmed`] or [`AbiError::AdapterFailure`] if denied.
     pub fn request_arm(&mut self, reason: &str) -> Result<(), AbiError> {
         let now = self.clock.now_ms();
-        self.fsm
-            .try_arm(&self.target, self.native_confirmed, now, reason, &mut self.audit)
+        self.fsm.try_arm(
+            &self.target,
+            self.native_confirmed,
+            now,
+            reason,
+            &mut self.audit,
+        )
     }
 
     /// Toggles execution via `CAPS_LOCK` (`Disarmed -> Armed`, `Armed -> Disarmed` + release).
@@ -193,14 +196,13 @@ where
             AuthorityState::Disarmed => self.request_arm("CAPS_LOCK"),
             AuthorityState::Armed => {
                 let now = self.clock.now_ms();
-                self.fsm.disarm(now, "CAPS_LOCK toggle off", &mut self.audit);
+                self.fsm
+                    .disarm(now, "CAPS_LOCK toggle off", &mut self.audit);
                 self.io.emergency_release_all()
             }
-            AuthorityState::HumanTakeoverDebounce | AuthorityState::CircuitBroken => {
-                Err(AbiError::InvalidInput(
-                    "cannot toggle CAPS_LOCK from non-ready state".to_string(),
-                ))
-            }
+            AuthorityState::HumanTakeoverDebounce | AuthorityState::CircuitBroken => Err(
+                AbiError::InvalidInput("cannot toggle CAPS_LOCK from non-ready state".to_string()),
+            ),
         }
     }
 
@@ -300,4 +302,3 @@ where
         &mut self.io
     }
 }
-

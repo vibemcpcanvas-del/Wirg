@@ -67,7 +67,11 @@ impl HumanisticMotor {
 
     /// Generates the next `(interval_ms, hold_ms)` using triangular human-like jitter,
     /// records an in-memory `MonitorSample`, and evaluates rhythm integrity.
-    pub fn next_step(&mut self, rule: &RuleMapping, now: MonotonicMs) -> (u64, u64, IntegrityVerdict) {
+    pub fn next_step(
+        &mut self,
+        rule: &RuleMapping,
+        now: MonotonicMs,
+    ) -> (u64, u64, IntegrityVerdict) {
         let interval_ms = self.sample_triangular(rule.min_interval_ms, rule.max_interval_ms);
         let hold_ms = self.sample_triangular(MIN_HOLD_MS, MAX_HOLD_MS);
 
