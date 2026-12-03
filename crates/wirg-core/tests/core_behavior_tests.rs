@@ -5,8 +5,7 @@ use wirg_abi::testing::{
 };
 use wirg_abi::{
     AuthorityState, ClockPort, GlobalInputEvent, InputAction, KeyCode, LlmError,
-    LlmMappingProposal, RuleMapping,
-    TargetKind, TargetWindowId, TargetWindowInfo,
+    LlmMappingProposal, RuleMapping, TargetKind, TargetWindowId, TargetWindowInfo,
 };
 use wirg_core::authority::TAKEOVER_DEBOUNCE_MS;
 use wirg_core::motor::{HumanisticMotor, IntegrityVerdict, MAX_MONITOR_SAMPLES};

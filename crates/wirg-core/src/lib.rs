@@ -11,9 +11,8 @@ pub mod rules;
 
 use wirg_abi::{
     AbiError, AuditGatePort, AuthorityState, ClockPort, GlobalInputEvent, InputAction,
-    InputOutputPort, LlmError,
-    LlmMappingPort, LlmMappingProposal, LlmMappingRequest, MonotonicMs, SecureStoragePort,
-    StorageError, StorageKey, TargetKind, MIN_LLM_MAX_TOKENS,
+    InputOutputPort, LlmError, LlmMappingPort, LlmMappingProposal, LlmMappingRequest, MonotonicMs,
+    SecureStoragePort, StorageError, StorageKey, TargetKind, MIN_LLM_MAX_TOKENS,
 };
 
 use crate::authority::AuthorityFsm;

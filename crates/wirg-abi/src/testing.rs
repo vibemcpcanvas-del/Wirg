@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     AbiError, AuditEvent, AuditGatePort, ClockPort, GateVerdict, GlobalInputEvent, InputAction,
-    InputOutputPort,
-    KeyCode, LlmError, LlmMappingPort, LlmMappingProposal, LlmMappingRequest, MonotonicMs,
-    SecureStoragePort, StorageError, StorageKey, TargetKind, TargetWindowId, TargetWindowInfo,
+    InputOutputPort, KeyCode, LlmError, LlmMappingPort, LlmMappingProposal, LlmMappingRequest,
+    MonotonicMs, SecureStoragePort, StorageError, StorageKey, TargetKind, TargetWindowId,
+    TargetWindowInfo,
 };
 
 /// Deterministic virtual clock for `ClockPort`.
