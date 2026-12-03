@@ -92,6 +92,7 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 <!-- AUTO-LOG:START -->
 | 날짜 | 커밋 | 구분 | 변경 내용 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-03 | `b3abd3a` | `fix(collection,llm)` | add 1-page User Flow contract and resolve 4 runtime regressions |
 | 2026-12-03 | `8f9b419` | `ci(security)` | grant checks:write to rustsec-audit job for check-run reporting |
 | 2026-12-03 | `81ad9c8` | `ci(security)` | adopt OpenSSF Scorecard, Rust Clippy & RustSec CVE gates and prune legacy audit artifacts |
 | 2026-12-02 | `0d507b4` | `test(collection,hygiene)` | remove test theater and harden Collection provenance tests |
@@ -116,5 +117,4 @@ Automated tests establish keymap validation, offline CLI behavior, replay diagno
 | 2026-11-30 | `9ec74f5` | `feat(K-08,K-09)` | lift atomic emergency shutdown to platform-neutral path and add OS parity tests |
 | 2026-11-30 | `615c155` | `fix(K-07)` | eliminate all 7 Linux cross-platform Rust compiler warnings |
 | 2026-11-30 | `1765cab` | `perf(K-06)` | add auto README version log workflow and optimize GitHub Actions with rust-cache |
-| 2026-11-30 | `95e4c60` | `chore(vm)` | add SESSION_HANDOFF.md and reproducible Linux VM bootstrap script |
 <!-- AUTO-LOG:END -->
