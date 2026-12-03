@@ -66,6 +66,8 @@ pub fn run() {
     let _ = rt_affinity::disable_process_timer_throttling();
     let workspace = resolve_workspace_root();
     let profiler = Arc::new(HabitProfilerService::initialize(&workspace));
+    profiler.set_enabled(false);
+    profiler.set_logging_enabled(false);
     let boot_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
